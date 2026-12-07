@@ -109,6 +109,14 @@ class VaultShareController extends \App\Http\Controllers\Controller
         $user = $request->user();
         $entry = $this->visibleEntry($request, $id);
 
+        // Payment cards never leave the CRM by link: a card number and CVV in
+        // a forwardable URL is a card anybody holding it can spend.
+        if ($entry->isCard()) {
+            return response()->json([
+                'message' => 'Payment cards cannot be shared by link.',
+            ], 422);
+        }
+
         $maxDays = (int) ModuleConfig::get('vault.share.max_days', self::DEFAULT_MAX_DAYS);
         $maxDays = $maxDays > 0 ? $maxDays : self::DEFAULT_MAX_DAYS;
 

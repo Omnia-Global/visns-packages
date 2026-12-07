@@ -49,6 +49,10 @@ abstract class VaultTestCase extends TestCase
         $this->runPackageMigration(
             '2026_08_26_010000_add_meta_to_vault_access_logs_table.php'
         );
+        // Payment cards (type + card columns).
+        $this->runPackageMigration(
+            '2026_12_07_100000_add_card_fields_to_vault_entries_table.php'
+        );
     }
 
     protected function staffWith(string ...$permissions): User

@@ -1416,6 +1416,18 @@ return [
         'confirmation_ttl_minutes' => 10,
 
         /*
+        | A step-up the HOST runs before a payment card's number and CVV are
+        | revealed. Null (the default) means none: a card reveals like a login.
+        | Otherwise a class name resolved from the container and invoked as
+        | `__invoke(Request $request, VaultEntry $entry): ?Response` - null
+        | lets the reveal go ahead, a Response is answered instead (nothing is
+        | revealed and nothing is logged). The CRM uses it to ask for a
+        | passkey (a 428 with `confirm: true`, which the vault UI turns into
+        | the passkey prompt and then retries).
+        */
+        'card_reveal_gate' => null,
+
+        /*
         | Laravel throttle strings, "<max>,<minutes>". `reveal` covers the
         | password reveal and the TOTP code (a code is re-fetched every period,
         | so it has to be generous); `confirm` is deliberately tight - it guards
@@ -1514,7 +1526,7 @@ return [
         // `client_label` is included so typing a client's name finds every
         // credential held for them, not just the ones whose title happens to
         // mention it.
-        'search_columns' => ['title', 'username', 'url', 'client_label'],
+        'search_columns' => ['title', 'username', 'url', 'client_label', 'card_holder'],
 
         /*
         | Assigning an entry to a client.

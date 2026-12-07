@@ -37,7 +37,7 @@ class VaultEntry extends Model
 
     protected $guarded = [];
 
-    protected $hidden = ['password', 'totp_secret'];
+    protected $hidden = ['password', 'totp_secret', 'card_number', 'card_cvv'];
 
     protected $appends = ['has_totp'];
 
@@ -45,6 +45,9 @@ class VaultEntry extends Model
         'password' => 'encrypted',
         'totp_secret' => 'encrypted',
         'notes' => 'encrypted',
+        // A card entry's two secrets; same key, same threat model.
+        'card_number' => 'encrypted',
+        'card_cvv' => 'encrypted',
         'tags' => 'array',
         'password_rotated_at' => 'datetime',
         'totp_digits' => 'integer',
@@ -70,6 +73,92 @@ class VaultEntry extends Model
     public function getHasTotpAttribute(): bool
     {
         return trim((string) ($this->totp_secret ?? '')) !== '';
+    }
+
+    /**
+     * The entry types. 'login' is every row written before cards existed.
+     */
+    public const TYPES = ['login', 'card'];
+
+    public function isCard(): bool
+    {
+        return $this->type === 'card';
+    }
+
+    /**
+     * Whether the card's expiry month is over. A card is valid THROUGH its
+     * expiry month, so 12/26 is still good on 31 December 2026.
+     */
+    public function cardExpired(): bool
+    {
+        if (! preg_match('/^(\d{2})\/(\d{2})$/', (string) $this->card_expiry, $m)) {
+            return false;
+        }
+
+        $endOfMonth = now()->setDate(2000 + (int) $m[2], (int) $m[1], 1)->endOfMonth();
+
+        return now()->greaterThan($endOfMonth);
+    }
+
+    /**
+     * Digits only: what a person pastes has spaces or dashes in it.
+     */
+    public static function cardDigits(?string $number): string
+    {
+        return preg_replace('/\D+/', '', (string) $number);
+    }
+
+    /**
+     * The Luhn check every real card number passes. Catches a mistyped digit,
+     * which is the mistake that matters: a card number that is wrong by one
+     * digit fails at the checkout when somebody needs it.
+     */
+    public static function luhnValid(string $digits): bool
+    {
+        $sum = 0;
+        $double = false;
+
+        for ($i = strlen($digits) - 1; $i >= 0; $i--) {
+            $d = (int) $digits[$i];
+
+            if ($double) {
+                $d *= 2;
+
+                if ($d > 9) {
+                    $d -= 9;
+                }
+            }
+
+            $sum += $d;
+            $double = ! $double;
+        }
+
+        return $digits !== '' && $sum % 10 === 0;
+    }
+
+    /**
+     * The network, from the number's prefix (IIN ranges). Null when it is none
+     * of the common ones - a label, not something anything depends on.
+     */
+    public static function cardBrand(string $digits): ?string
+    {
+        $patterns = [
+            'amex' => '/^3[47]/',
+            'diners' => '/^3(0[0-5]|[68])/',
+            'jcb' => '/^35(2[89]|[3-8])/',
+            'visa' => '/^4/',
+            'mastercard' => '/^(5[1-5]|2(2[2-9]|[3-6]\d|7[01]|720))/',
+            'discover' => '/^(6011|65|64[4-9])/',
+            'unionpay' => '/^62/',
+        ];
+
+        foreach ($patterns as $brand => $pattern) {
+            if (preg_match($pattern, $digits)) {
+                return $brand;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -174,11 +263,13 @@ class VaultEntry extends Model
         // client's name into the search box find their credentials, which is
         // how most people look for one - they remember whose firewall it is
         // long before they remember what the entry was called.
-        $allowed = ['title', 'username', 'url', 'visibility', 'client_label'];
+        // `card_holder` is plaintext on purpose (see the card migration);
+        // the number and CVV are encrypted and can never be searched.
+        $allowed = ['title', 'username', 'url', 'visibility', 'client_label', 'card_holder'];
 
         $configured = (array) ModuleConfig::get(
             'vault.search_columns',
-            ['title', 'username', 'url', 'client_label']
+            ['title', 'username', 'url', 'client_label', 'card_holder']
         );
 
         $columns = array_values(

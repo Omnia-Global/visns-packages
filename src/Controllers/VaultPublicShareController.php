@@ -103,7 +103,7 @@ class VaultPublicShareController extends \App\Http\Controllers\Controller
         // "live, at reveal time" has to mean this line.
         $entry = VaultEntry::withTrashed()->find($share->vault_entry_id);
 
-        if ($entry === null || $entry->deleted_at !== null) {
+        if ($entry === null || $entry->deleted_at !== null || $entry->isCard()) {
             // The view is spent and that is correct - it was a real click on a
             // real link. There is simply nothing behind it any more.
             return $this->gone();
@@ -156,7 +156,10 @@ class VaultPublicShareController extends \App\Http\Controllers\Controller
         // cascade only covers a hard delete, and the vault does not do those.
         $entry = VaultEntry::query()->find($share->vault_entry_id);
 
-        return $entry === null ? null : $share;
+        // Nor does a link made while the entry was a login, after it became a
+        // card: on a card `password` is the PIN. Same "gone" as every other
+        // failure, before any view is spent.
+        return $entry === null || $entry->isCard() ? null : $share;
     }
 
     /**

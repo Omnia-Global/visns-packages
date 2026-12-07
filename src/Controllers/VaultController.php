@@ -6,6 +6,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\Response;
 use InvalidArgumentException;
 use Visnsstudio\VisnsPackages\Models\VaultAccessLog;
 use Visnsstudio\VisnsPackages\Models\VaultEntry;
@@ -80,6 +81,7 @@ class VaultController extends \App\Http\Controllers\Controller
         // client has no credentials" to a caller that asked something else.
         $request->validate([
             'client_id' => ['nullable', 'integer', 'min:1'],
+            'type' => ['nullable', Rule::in(VaultEntry::TYPES)],
         ]);
 
         $perPage = (int) $request->input('per_page', self::DEFAULT_PER_PAGE);
@@ -99,15 +101,19 @@ class VaultController extends \App\Http\Controllers\Controller
             ? 'desc'
             : 'asc';
 
-        $query = VaultEntry::query()
+        $query = $this->loginsOnlyFor($request, VaultEntry::query()
             ->visibleTo($user)
-            ->search($request->input('search'));
+            ->search($request->input('search')));
 
         // Scoped to one client, which is what a customer's Credentials tab
         // asks for. Applied AFTER `visibleTo`, never instead of it — narrowing
         // to a client must not widen what the user is allowed to see.
         if ($request->filled('client_id')) {
             $query->where('client_id', (int) $request->input('client_id'));
+        }
+
+        if ($request->filled('type')) {
+            $query->where('type', (string) $request->input('type'));
         }
 
         // Soft-deleted entries are an administrator's concern; for everyone else
@@ -175,6 +181,7 @@ class VaultController extends \App\Http\Controllers\Controller
         $entry = new VaultEntry();
 
         $entry->title = $data['title'];
+        $entry->type = $data['type'] ?? 'login';
         $entry->username = $data['username'] ?? null;
         $entry->url = $data['url'] ?? null;
         $entry->notes = $data['notes'] ?? null;
@@ -192,6 +199,7 @@ class VaultController extends \App\Http\Controllers\Controller
         }
 
         $this->applyTotp($entry, $data['totp_secret'] ?? null);
+        $this->applyCard($entry, $data, true);
 
         $entry->save();
 
@@ -266,6 +274,12 @@ class VaultController extends \App\Http\Controllers\Controller
         if (array_key_exists('totp_secret', $data)) {
             $this->applyTotp($entry, $data['totp_secret']);
         }
+
+        if (array_key_exists('type', $data) && $data['type'] !== null) {
+            $entry->type = $data['type'];
+        }
+
+        $this->applyCard($entry, $data, false);
 
         $entry->updated_by_user_id = $user?->id;
         $entry->save();
@@ -355,13 +369,67 @@ class VaultController extends \App\Http\Controllers\Controller
     {
         $entry = $this->visibleEntry($request, $id);
 
-        VaultAccessLog::record($entry, 'reveal_password', $request);
+        // A card can sit behind a host step-up (a passkey, on the CRM). The
+        // refusal is answered before the log row: nothing was revealed.
+        if ($entry->isCard() && ($refusal = $this->cardRevealRefusal($request, $entry))) {
+            $refusal->headers->set('Cache-Control', 'no-store');
 
-        return $this->noStore(response()->json([
-            'password' => $entry->password !== null && $entry->password !== ''
-                ? $entry->password
-                : null,
-        ]));
+            return $refusal;
+        }
+
+        // One reveal hands over every secret the entry has, so the log row
+        // says which kind it was: "revealed card" is the line somebody
+        // auditing a card's use will be looking for.
+        VaultAccessLog::record(
+            $entry,
+            $entry->isCard() ? 'reveal_card' : 'reveal_password',
+            $request
+        );
+
+        $blankToNull = fn($v) => $v !== null && $v !== '' ? $v : null;
+
+        $payload = ['password' => $blankToNull($entry->password)];
+
+        // Card keys only on a card: a login's reveal stays exactly
+        // `{password}`, the shape the extension and the iOS app decode.
+        if ($entry->isCard()) {
+            $payload['card_number'] = $blankToNull($entry->card_number);
+            $payload['card_cvv'] = $blankToNull($entry->card_cvv);
+        }
+
+        return $this->noStore(response()->json($payload));
+    }
+
+    /**
+     * The host's step-up for a card reveal (`vault.card_reveal_gate`), or
+     * null when there is none or it lets this reveal through. A gate that is
+     * configured but cannot be resolved fails CLOSED: a typo in the config
+     * must not quietly hand out card numbers.
+     */
+    protected function cardRevealRefusal(Request $request, VaultEntry $entry): ?Response
+    {
+        $gate = config('visns-packages.vault.card_reveal_gate');
+
+        if ($gate === null || $gate === '' || $gate === false) {
+            return null;
+        }
+
+        try {
+            $callable = is_string($gate) ? app($gate) : $gate;
+        } catch (\Throwable $e) {
+            report($e);
+            $callable = null;
+        }
+
+        if (!is_callable($callable)) {
+            return response()->json([
+                'message' => 'Card details cannot be revealed right now.',
+            ], 503);
+        }
+
+        $answer = $callable($request, $entry);
+
+        return $answer instanceof Response ? $answer : null;
     }
 
     /**
@@ -478,8 +546,8 @@ class VaultController extends \App\Http\Controllers\Controller
      */
     private function visibleEntry(Request $request, $id): VaultEntry
     {
-        $entry = VaultEntry::query()
-            ->visibleTo($request->user())
+        $entry = $this->loginsOnlyFor($request, VaultEntry::query()
+            ->visibleTo($request->user()))
             ->find($id);
 
         if ($entry === null) {
@@ -487,6 +555,27 @@ class VaultController extends \App\Http\Controllers\Controller
         }
 
         return $entry;
+    }
+
+    /**
+     * Request attribute a host application sets on callers that only
+     * understand logins (a browser extension, a mobile app). For them a card
+     * entry does not exist: absent from the list, 404 by id, and so never
+     * revealed. Narrows only; it can never widen `visibleTo`.
+     */
+    public const LOGINS_ONLY_ATTRIBUTE = 'visns.vault.logins_only';
+
+    /**
+     * @param  \Illuminate\Database\Eloquent\Builder  $query
+     * @return \Illuminate\Database\Eloquent\Builder
+     */
+    private function loginsOnlyFor(Request $request, $query)
+    {
+        if ($request->attributes->get(self::LOGINS_ONLY_ATTRIBUTE)) {
+            $query->where((new VaultEntry())->getTable() . '.type', 'login');
+        }
+
+        return $query;
     }
 
     /**
@@ -545,6 +634,7 @@ class VaultController extends \App\Http\Controllers\Controller
         return [
             'id' => $entry->id,
             'title' => $entry->title,
+            'type' => $entry->type ?: 'login',
             'username' => $entry->username,
             'url' => $entry->url,
             'has_totp' => $entry->has_totp,
@@ -553,6 +643,19 @@ class VaultController extends \App\Http\Controllers\Controller
             'client_label' => $entry->client_label,
             'client_url' => $this->clientUrl($entry->client_id),
             'tags' => $entry->tags ?? [],
+            // Card facts that are safe in a list. The number and CVV are not
+            // here - only whether they exist - for the same reason the
+            // password is not.
+            'card_holder' => $entry->card_holder,
+            'card_brand' => $entry->card_brand,
+            'card_last4' => $entry->card_last4,
+            'card_expiry' => $entry->card_expiry,
+            'card_expired' => $entry->isCard() && $entry->cardExpired(),
+            'has_card_number' => trim((string) ($entry->card_number ?? '')) !== '',
+            'has_card_cvv' => trim((string) ($entry->card_cvv ?? '')) !== '',
+            // Whether there is anything to reveal - on a card, its PIN. A
+            // boolean, like has_totp; the value itself stays behind reveal.
+            'has_password' => trim((string) ($entry->password ?? '')) !== '',
             'owner_user_id' => $entry->owner_user_id,
             'updated_at' => $entry->updated_at?->toIso8601String(),
             'password_rotated_at' => $entry->password_rotated_at?->toIso8601String(),
@@ -751,7 +854,98 @@ class VaultController extends \App\Http\Controllers\Controller
             // resolved against the configured model below, and an id that
             // resolves to nothing simply clears the assignment.
             'client_id' => ['nullable', 'integer'],
+            'type' => ['nullable', Rule::in(VaultEntry::TYPES)],
+            'card_holder' => ['nullable', 'string', 'max:191'],
+            'card_number' => ['nullable', 'string', 'max:40', $this->cardNumberRule()],
+            'card_cvv' => ['nullable', 'string', 'regex:/^\s*\d{3,4}\s*$/'],
+            'card_expiry' => ['nullable', 'string', 'regex:/^\s*(0?[1-9]|1[0-2])\s*\/\s*(\d{2}|\d{4})\s*$/'],
+        ], [
+            'card_cvv.regex' => 'The CVV must be 3 or 4 digits.',
+            'card_expiry.regex' => 'The expiry must be MM/YY.',
         ]);
+    }
+
+    /**
+     * 12 to 19 digits once spaces and dashes are gone, passing Luhn.
+     */
+    private function cardNumberRule(): callable
+    {
+        return function (string $attribute, $value, $fail): void {
+            $digits = VaultEntry::cardDigits((string) $value);
+
+            if ($digits === '') {
+                return;
+            }
+
+            if (preg_match('/[^\d\s-]/', (string) $value) || strlen($digits) < 12 || strlen($digits) > 19) {
+                $fail('The card number must be 12 to 19 digits.');
+
+                return;
+            }
+
+            if (! VaultEntry::luhnValid($digits)) {
+                $fail('That card number is not valid - check it for a mistyped digit.');
+            }
+        };
+    }
+
+    /**
+     * Write the card fields, or clear them on an entry that is not a card.
+     *
+     * The number and CVV are three-state on update exactly like the password
+     * (see update()): absent keeps, blank clears, a value replaces. The brand
+     * and last four are derived from the number here and nowhere else, so
+     * they cannot disagree with it.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function applyCard(VaultEntry $entry, array $data, bool $creating): void
+    {
+        if (! $entry->isCard()) {
+            // A login carries no card data, including one that used to be a
+            // card: leaving a number behind on a row the UI no longer shows
+            // as a card is a secret nobody knows is there.
+            foreach (['card_holder', 'card_brand', 'card_last4', 'card_expiry', 'card_number', 'card_cvv'] as $column) {
+                $entry->{$column} = null;
+            }
+
+            return;
+        }
+
+        if ($creating || array_key_exists('card_holder', $data)) {
+            $holder = trim((string) ($data['card_holder'] ?? ''));
+            $entry->card_holder = $holder !== '' ? $holder : null;
+        }
+
+        if ($creating || array_key_exists('card_expiry', $data)) {
+            $entry->card_expiry = $this->normaliseExpiry($data['card_expiry'] ?? null);
+        }
+
+        if ($creating || array_key_exists('card_number', $data)) {
+            $digits = VaultEntry::cardDigits($data['card_number'] ?? null);
+
+            $entry->card_number = $digits !== '' ? $digits : null;
+            $entry->card_last4 = $digits !== '' ? substr($digits, -4) : null;
+            $entry->card_brand = $digits !== '' ? VaultEntry::cardBrand($digits) : null;
+        }
+
+        if ($creating || array_key_exists('card_cvv', $data)) {
+            $cvv = trim((string) ($data['card_cvv'] ?? ''));
+            $entry->card_cvv = $cvv !== '' ? $cvv : null;
+        }
+    }
+
+    /**
+     * '3/2027', '03/27' and ' 03 / 2027 ' all become '03/27'. Already
+     * validated, so anything that does not match is simply blank.
+     */
+    private function normaliseExpiry($value): ?string
+    {
+        if (! preg_match('/^\s*(\d{1,2})\s*\/\s*(\d{2}|\d{4})\s*$/', (string) $value, $m)) {
+            return null;
+        }
+
+        return sprintf('%02d/%s', (int) $m[1], substr($m[2], -2));
     }
 
     /**
@@ -972,9 +1166,9 @@ class VaultController extends \App\Http\Controllers\Controller
     {
         $user = $request->user();
 
-        $query = VaultEntry::query()
+        $query = $this->loginsOnlyFor($request, VaultEntry::query()
             ->visibleTo($user)
-            ->whereNotNull($this->entriesTable() . '.client_id');
+            ->whereNotNull($this->entriesTable() . '.client_id'));
 
         // Matches the list: with "Show deleted" on, a client whose entries are
         // all deleted is still worth being able to filter to.

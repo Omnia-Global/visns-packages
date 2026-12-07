@@ -35,7 +35,8 @@ class VaultReencryptCommand extends Command
     protected $description = 'Re-encrypt every vault secret under the current APP_KEY';
 
     /** The columns the model holds under an `encrypted` cast. */
-    private const SECRETS = ['password', 'totp_secret', 'notes'];
+    /** Keep in step with VaultEntry::$casts: a column missing here is bricked by the next key rotation. */
+    private const SECRETS = ['password', 'totp_secret', 'notes', 'card_number', 'card_cvv'];
 
     public function handle(): int
     {
