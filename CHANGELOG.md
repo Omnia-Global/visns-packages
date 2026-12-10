@@ -5,7 +5,7 @@ Notable changes to `visnsstudio/visns-packages`.
 Entries before 4.15.0 were not kept in a file; the git log and the README's
 per-module sections are the record for those.
 
-## 4.33.0 — unreleased
+## 4.33.0 — 2026-12-10
 
 Several Zoom users can send for the house, every line counts what it sent
 today, and login codes rotate across a pool of numbers so no one Zoom user
