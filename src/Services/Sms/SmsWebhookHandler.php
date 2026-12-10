@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Log;
 use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Models\SmsMessage;
 use Visnsstudio\VisnsPackages\Models\SmsSystemMessage;
+use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 use Visnsstudio\VisnsPackages\Models\SmsThread;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Visnsstudio\VisnsPackages\Support\PhoneNumber;
@@ -142,11 +143,22 @@ class SmsWebhookHandler
         $system = $this->systemMessage($object);
 
         if ($system !== null) {
-            $system->forceFill([
+            $write = [
                 'status' => SmsSystemMessage::STATUS_SENT,
                 'error' => null,
                 'sent_at' => $system->sent_at ?? $this->dateTime($object),
-            ])->save();
+            ];
+
+            // A row from before 4.35.0, or one whose sender could not write
+            // the text: Zoom's own copy of it, so the archive is complete.
+            if ($system->body === null
+                && SchemaColumns::has($system->getTable(), 'body')
+                && ($text = $this->messageText($object)) !== ''
+            ) {
+                $write['body'] = $text;
+            }
+
+            $system->forceFill($write)->save();
 
             return 'ok';
         }
@@ -306,11 +318,18 @@ class SmsWebhookHandler
             return null;
         }
 
+        // Queued OR already marked failed (4.35.0): a send our side gave up on
+        // (a timeout cut the HTTP call short) can still have left Zoom, and
+        // its phone.sms_sent then arrives for a row that says `failed` with no
+        // provider id. 2026-12-11 06:34 a Microsoft sign-in code took that
+        // path and was threaded as "sent from the Zoom app". Never a row that
+        // already carries another message's id, never one nothing left.
         $queued = SmsSystemMessage::query()
             ->where('line_id', $line->id)
             ->where('to_number', $to)
-            ->where('status', SmsSystemMessage::STATUS_QUEUED)
-            ->where('created_at', '>=', Carbon::now()->subMinutes(2))
+            ->whereIn('status', [SmsSystemMessage::STATUS_QUEUED, SmsSystemMessage::STATUS_FAILED])
+            ->whereNull('provider_message_id')
+            ->where('created_at', '>=', Carbon::now()->subMinutes(5))
             ->orderByDesc('id')
             ->first();
 

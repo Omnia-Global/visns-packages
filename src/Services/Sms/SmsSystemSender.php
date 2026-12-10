@@ -9,6 +9,7 @@ use Visnsstudio\VisnsPackages\Models\SmsSystemMessage;
 use Visnsstudio\VisnsPackages\Services\Zoom\ZoomSmsClient;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Visnsstudio\VisnsPackages\Support\PhoneNumber;
+use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
 
 /**
@@ -189,12 +190,21 @@ class SmsSystemSender
         // code the user is about to type in, and the webhook guard needs a row
         // to match the provider id against by the time the event arrives - Zoom
         // can beat its own HTTP response.
-        $record = SmsSystemMessage::create([
+        $row = [
             'line_id' => $line->id,
             'purpose' => $purpose,
             'to_number' => $e164,
             'status' => SmsSystemMessage::STATUS_QUEUED,
-        ]);
+        ];
+
+        // The text itself (4.35.0): kept on this row for the codes archive, so
+        // nobody ever needs it from a thread. Only once the column exists, so
+        // an application that has not migrated yet sends exactly as before.
+        if (SchemaColumns::has((new SmsSystemMessage())->getTable(), 'body')) {
+            $row['body'] = $body;
+        }
+
+        $record = SmsSystemMessage::create($row);
 
         return $this->deliver($record, $line, $e164, $body, $purpose, $timeout);
     }

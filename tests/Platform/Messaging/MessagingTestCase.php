@@ -75,6 +75,7 @@ abstract class MessagingTestCase extends TestCase
             // line flagged every send goes exactly where it went before.
             '2026_12_10_100000_create_sms_line_usage_table.php',
             '2026_12_10_100010_add_pool_to_sms_lines_table.php',
+            '2026_12_11_100000_add_body_to_sms_system_messages_table.php',
         ] as $migration) {
             $this->runPackageMigration($migration);
         }

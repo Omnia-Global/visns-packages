@@ -5,6 +5,21 @@ Notable changes to `visnsstudio/visns-packages`.
 Entries before 4.15.0 were not kept in a file; the git log and the README's
 per-module sections are the record for those.
 
+## 4.35.0 — 2026-12-11
+
+System texts (login codes and every other `SmsSystemSender` send) now keep
+their wording on their own row, `sms_system_messages.body` (new migration,
+nullable), for an application's codes archive; the owner decided keeping it is
+fine as long as it never lands in a conversation. Never logged.
+
+The webhook's guard that keeps a code out of the inbox now also claims a
+`phone.sms_sent` for a system row already marked `failed` with no provider id,
+inside five minutes (was: `queued` only, two minutes). A send whose HTTP call
+timed out can still leave Zoom, and its notice was being threaded as "sent from
+the Zoom app", code and all. A claimed row is marked sent, takes Zoom's message
+id, and takes Zoom's copy of the text when it has none. A row that already
+carries another message's id is never claimed.
+
 ## 4.34.0 — 2026-12-11
 
 Four tools for SMS campaigns and client-owned templates. No migration; two

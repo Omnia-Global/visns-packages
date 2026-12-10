@@ -57,7 +57,7 @@ class MessagingSystemSendTest extends MessagingTestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_a_system_send_goes_to_zoom_on_the_line_and_records_no_body(): void
+    public function test_a_system_send_goes_to_zoom_on_the_line_and_keeps_its_text_out_of_the_inbox(): void
     {
         $this->useZoom();
 
@@ -90,9 +90,9 @@ class MessagingSystemSendTest extends MessagingTestCase
         $this->assertNotNull($record->sent_at);
         $this->assertNull($record->error);
 
-        // The code is not written down anywhere: there is no column that could
-        // hold it, and nothing landed in the inbox.
-        $this->assertFalse(Schema::hasColumn($record->getTable(), 'body'));
+        // The text lives on this row, for the codes archive (4.35.0), and
+        // nothing landed in the inbox.
+        $this->assertSame('Your code is 123456', $record->body);
         $this->assertSame(0, SmsThread::query()->count());
         $this->assertSame(0, SmsMessage::query()->count());
     }
@@ -259,6 +259,76 @@ class MessagingSystemSendTest extends MessagingTestCase
         // The point of the guard.
         $this->assertSame(0, SmsThread::query()->count());
         $this->assertSame(0, SmsMessage::query()->count());
+    }
+
+    /**
+     * 4.35.0: a send our side gave up on (the HTTP call timed out, the row says
+     * failed, no provider id) still left Zoom. Its phone.sms_sent must find the
+     * row, mark it sent and fill its text, and never become a thread message.
+     */
+    public function test_a_sent_event_for_a_send_we_gave_up_on_is_still_ours(): void
+    {
+        $line = $this->line([], [
+            'phone_number' => '+61893752549',
+            'zoom_user_id' => 'zoom-user-9',
+        ]);
+
+        $record = SmsSystemMessage::create([
+            'line_id' => $line->id,
+            'purpose' => 'entra_otp',
+            'to_number' => '+61412345678',
+            'status' => SmsSystemMessage::STATUS_FAILED,
+            'error' => 'timed out',
+        ]);
+
+        $outcome = $this->handle('phone.sms_sent', [
+            'session_id' => 'session-1',
+            'message_id' => 'zoom-message-7',
+            'message' => 'Use verification code 921381 for Microsoft authentication.',
+            'sender' => ['phone_number' => '+61893752549'],
+            'to_members' => [['phone_number' => '+61412345678']],
+            'date_time' => '2026-12-10T22:34:29Z',
+        ]);
+
+        $this->assertSame('ok', $outcome);
+
+        $record->refresh();
+
+        $this->assertSame(SmsSystemMessage::STATUS_SENT, $record->status);
+        $this->assertNull($record->error);
+        $this->assertSame('zoom-message-7', $record->provider_message_id);
+        $this->assertSame('Use verification code 921381 for Microsoft authentication.', $record->body);
+        $this->assertSame(0, SmsThread::query()->count());
+        $this->assertSame(0, SmsMessage::query()->count());
+    }
+
+    public function test_a_sent_event_never_claims_an_old_or_already_matched_system_row(): void
+    {
+        $line = $this->line([], ['phone_number' => '+61893752549', 'zoom_user_id' => 'zoom-user-9']);
+
+        $old = SmsSystemMessage::create([
+            'line_id' => $line->id, 'purpose' => 'two_factor', 'to_number' => '+61412345678',
+            'status' => SmsSystemMessage::STATUS_FAILED,
+        ]);
+        $old->forceFill(['created_at' => now()->subMinutes(10)])->save();
+
+        SmsSystemMessage::create([
+            'line_id' => $line->id, 'purpose' => 'two_factor', 'to_number' => '+61412345678',
+            'status' => SmsSystemMessage::STATUS_FAILED, 'provider_message_id' => 'another-message',
+        ]);
+
+        // Neither is this text: it is a person's own text from the Zoom app.
+        $this->handle('phone.sms_sent', [
+            'session_id' => 'session-2',
+            'message_id' => 'zoom-message-8',
+            'message' => 'Running late, see you at 3',
+            'sender' => ['phone_number' => '+61893752549'],
+            'to_members' => [['phone_number' => '+61412345678']],
+            'date_time' => '2026-12-10T22:34:29Z',
+        ]);
+
+        $this->assertSame(1, SmsMessage::query()->count());
+        $this->assertNull($old->fresh()->body);
     }
 
     public function test_a_failed_event_for_a_system_message_marks_it_failed(): void
