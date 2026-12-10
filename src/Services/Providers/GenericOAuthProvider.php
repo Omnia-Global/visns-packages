@@ -26,11 +26,30 @@ use Visnsstudio\VisnsPackages\Services\IntegrationRegistry;
  */
 class GenericOAuthProvider extends AbstractOAuthProvider
 {
+    /** See lastTokenError(). */
+    private ?string $lastTokenError = null;
+
     public function __construct(
         private string $providerKey,
         array $config = [],
     ) {
         parent::__construct($config);
+    }
+
+    /**
+     * The OAuth `error` code of the last token request this instance made that
+     * the server refused (`invalid_grant`, `invalid_client`), or null.
+     *
+     * refreshToken() answers null for every failure alike, and a caller that
+     * must tell "this stored sign-in is dead for good" (`invalid_grant`: only a
+     * new consent replaces it) from "our app secret is wrong" or "the provider
+     * did not answer" has nothing else to read. Null after a success, after a
+     * request that threw, and before any request at all: only a refusal the
+     * server put in words sets it.
+     */
+    public function lastTokenError(): ?string
+    {
+        return $this->lastTokenError;
     }
 
     protected function getProviderName(): string
@@ -170,6 +189,8 @@ class GenericOAuthProvider extends AbstractOAuthProvider
 
     private function tokenRequest(array $payload): ?array
     {
+        $this->lastTokenError = null;
+
         $request = Http::asForm()->timeout(15);
 
         // `oauth.client_auth = 'basic'` sends the client credentials as HTTP
@@ -211,6 +232,10 @@ class GenericOAuthProvider extends AbstractOAuthProvider
                 // there is nothing to diagnose from.
                 'error' => is_array($body) ? ($body['error'] ?? null) : null,
             ]);
+
+            if (is_array($body) && is_string($body['error'] ?? null)) {
+                $this->lastTokenError = $body['error'];
+            }
 
             return null;
         }

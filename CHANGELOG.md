@@ -5,6 +5,37 @@ Notable changes to `visnsstudio/visns-packages`.
 Entries before 4.15.0 were not kept in a file; the git log and the README's
 per-module sections are the record for those.
 
+## 4.33.1 — 2026-12-11
+
+A Zoom SMS sign-in that Zoom has refused for good is now recorded on the
+connection, so the screens can say "reconnect" instead of "Connected". In
+production a connection's refresh token came back `invalid_grant` (the stored
+sign-in is dead and only a new consent replaces it), and the package only
+logged it. No migration.
+
+`GenericOAuthProvider::lastTokenError()` answers the OAuth `error` code of the
+instance's last refused token request, and null after a success, a request
+that threw, or none at all. When a `zoom_sms` refresh is refused with
+`invalid_grant`, `OAuthConnection::markRefreshRefused()` stamps
+`metadata.refresh_refused_at` (the first refusal's time is kept) and
+`refreshRefusedAt()` reads it back. Any other refusal, such as `invalid_client`
+(our app secret) or Zoom not answering, stamps nothing, because it is not the
+connection's fault. The `sms.zoom token refresh was refused` log line now
+carries the `error` code. A renewal that works (`updateTokens()`) removes the
+stamp, and a new row never carries one. Tokens, `is_active` and the line a
+send goes out on are unchanged.
+
+`IntegrationRegistry::status()` answers `expired` with the label "Sign-in
+refused: reconnect" while any active house connection of an oauth2
+integration is stamped; a client's rows and inactive rows do not count.
+
+Connecting a house Zoom user (`storeHouseConnection()`) now retires another
+active house row that still cannot say whose it is and carries the stamp: it
+could never send again nor learn its user, so it would otherwise sit beside the
+new connection for ever. A refused row whose user is known stays active until
+that user reconnects. The `sms.zoom house connection stored` log line counts
+them as `retired`.
+
 ## 4.33.0 — 2026-12-10
 
 Several Zoom users can send for the house, every line counts what it sent

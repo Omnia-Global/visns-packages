@@ -198,6 +198,14 @@ class IntegrationRegistry
      * States are deliberately few: `connected`, `expired`, `configured`
      * (ready, not yet connected), `incomplete` (missing a required field),
      * `disabled`.
+     *
+     * An oauth2 integration is also `expired` ("Sign-in refused: reconnect",
+     * 4.33.1) while ANY active house connection of it carries the refusal stamp
+     * (OAuthConnection::refreshRefusedAt()): the provider has said that stored
+     * sign-in will never produce a token again, and "Connected" over it is the
+     * screen lying until somebody reconnects. Any one row counts, not only the
+     * newest, because a house with several Zoom users sends on each of them.
+     * A client's rows and inactive rows are not the house's problem.
      */
     public function status(string $provider): array
     {
@@ -231,6 +239,10 @@ class IntegrationRegistry
                 return ['state' => 'expired', 'label' => 'Authorisation expired'];
             }
 
+            if ($this->houseSignInRefused($provider)) {
+                return ['state' => 'expired', 'label' => 'Sign-in refused: reconnect'];
+            }
+
             return [
                 'state' => 'connected',
                 'label' => 'Connected',
@@ -244,6 +256,31 @@ class IntegrationRegistry
         // An api_key integration is "connected" once its keys are present;
         // whether they WORK is what Test connection is for.
         return ['state' => 'connected', 'label' => 'Configured'];
+    }
+
+    /**
+     * Does any active house connection of this provider carry the refusal
+     * stamp? Compared in PHP over the handful of rows: a JSON path in SQL reads
+     * differently on SQLite, MySQL and MariaDB. A failed read is "no", so the
+     * status falls through to the answer it gave before 4.33.1.
+     */
+    private function houseSignInRefused(string $provider): bool
+    {
+        try {
+            return OAuthConnection::query()
+                ->forClient(null)
+                ->where('provider', $provider)
+                ->where('is_active', true)
+                ->get()
+                ->contains(static fn (OAuthConnection $row): bool => $row->refreshRefusedAt() !== null);
+        } catch (\Throwable $e) {
+            Log::warning('Integration connections unreadable', [
+                'provider' => $provider,
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 
     /**

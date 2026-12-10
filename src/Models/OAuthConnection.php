@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Carbon;
 use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 
 /**
@@ -24,6 +25,13 @@ use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 class OAuthConnection extends Model
 {
     use HasFactory;
+
+    /**
+     * The `metadata` key stamped when the provider refused the refresh token
+     * for good - see markRefreshRefused(). Inside metadata rather than a
+     * column so no migration is needed.
+     */
+    public const REFRESH_REFUSED_KEY = 'refresh_refused_at';
 
     protected $table = 'oauth_connections';
 
@@ -132,14 +140,82 @@ class OAuthConnection extends Model
      */
     public function updateTokens(array $tokenData): bool
     {
-        return $this->update([
+        $attributes = [
             'access_token' => $tokenData['access_token'],
             'refresh_token' => $tokenData['refresh_token'] ?? $this->refresh_token,
-            'expires_at' => isset($tokenData['expires_in']) 
-                ? now()->addSeconds($tokenData['expires_in']) 
+            'expires_at' => isset($tokenData['expires_in'])
+                ? now()->addSeconds($tokenData['expires_in'])
                 : null,
             'scopes' => $tokenData['scope'] ?? $this->scopes,
-        ]);
+        ];
+
+        // A renewal that worked proves the sign-in is alive, so a refusal
+        // stamped earlier no longer describes it. Only touched when the stamp
+        // is there: every other row's metadata is written exactly as before.
+        $metadata = (array) ($this->metadata ?? []);
+
+        if (array_key_exists(self::REFRESH_REFUSED_KEY, $metadata)) {
+            unset($metadata[self::REFRESH_REFUSED_KEY]);
+            $attributes['metadata'] = $metadata;
+        }
+
+        return $this->update($attributes);
+    }
+
+    /**
+     * Record that the provider refused this connection's refresh token for
+     * good (OAuth `invalid_grant`), under `metadata.refresh_refused_at`.
+     *
+     * Until 4.33.1 that refusal was only a log line, so every screen still
+     * said "Connected" over a sign-in that could never produce a token again.
+     * The FIRST refusal's time is kept, because that is when the connection
+     * died; later attempts only confirm it. Tokens, `is_active` and
+     * `sync_status` are left alone: the row still says whose sign-in it was,
+     * and only a new consent (or a renewal that somehow works, see
+     * updateTokens()) replaces it.
+     */
+    public function markRefreshRefused(): bool
+    {
+        $metadata = (array) ($this->metadata ?? []);
+
+        if (isset($metadata[self::REFRESH_REFUSED_KEY]) && $metadata[self::REFRESH_REFUSED_KEY] !== '') {
+            return true;
+        }
+
+        $metadata[self::REFRESH_REFUSED_KEY] = now()->toIso8601String();
+
+        return $this->forceFill(['metadata' => $metadata])->save();
+    }
+
+    /**
+     * When the provider first refused this connection's refresh token, or
+     * null. An absent or unreadable stamp is null: this is read on status
+     * screens, which must never throw over one bad value.
+     */
+    public function refreshRefusedAt(): ?Carbon
+    {
+        $value = Arr::get((array) ($this->metadata ?? []), self::REFRESH_REFUSED_KEY);
+
+        if (! is_string($value) || trim($value) === '') {
+            return null;
+        }
+
+        try {
+            return Carbon::parse($value);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Metadata for a NEW row: never the refusal stamp, which describes an old
+     * sign-in and not the one being stored.
+     */
+    private static function freshMetadata(array $metadata): array
+    {
+        unset($metadata[self::REFRESH_REFUSED_KEY]);
+
+        return $metadata;
     }
 
     /**
@@ -179,7 +255,7 @@ class OAuthConnection extends Model
                 : null,
             'scopes' => $tokenData['scope'] ?? [],
             'is_active' => true,
-            'metadata' => $metadata,
+            'metadata' => self::freshMetadata($metadata),
             'sync_status' => 'pending',
         ]);
     }
@@ -248,7 +324,7 @@ class OAuthConnection extends Model
                 : null,
             'scopes' => $tokenData['scope'] ?? [],
             'is_active' => true,
-            'metadata' => array_merge($metadata, [
+            'metadata' => array_merge(self::freshMetadata($metadata), [
                 'token_user' => [
                     'id' => $userId,
                     'email' => $email !== '' ? $email : null,

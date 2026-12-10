@@ -227,6 +227,16 @@ class ZoomSmsClient extends ZoomApiClient
      * connected before 4.33.0 replaces their old row rather than sitting
      * beside it. A row that cannot answer is left as it is.
      *
+     * Except one whose sign-in Zoom has refused for good (4.33.1): a row that
+     * still does not know its user after asking, and carries the refusal stamp
+     * (OAuthConnection::markRefreshRefused(), set by the attempt just made or
+     * by an earlier one), is retired. It can never send again and can never
+     * learn whose it was, so left alone it would sit beside the new connection
+     * as an unnamed, dead row for ever. A refused row whose user IS known stays
+     * active: the screen tells the owner which Zoom user to reconnect, and
+     * reconnecting as that user replaces it through storeUserConnection(). A
+     * row that merely could not be reached is not refused, and stays too.
+     *
      * @param  array<string, mixed>  $tokens    The provider's token answer.
      * @param  array<string, mixed>  $metadata  Stored on the new row.
      */
@@ -245,6 +255,7 @@ class ZoomSmsClient extends ZoomApiClient
         }
 
         $replaced = 0;
+        $retired = 0;
 
         try {
             $others = OAuthConnection::query()
@@ -271,6 +282,18 @@ class ZoomSmsClient extends ZoomApiClient
             if ($known !== '' && $known === $user['id']) {
                 $replaced++;
             }
+
+            if ($known === '' && $other->refreshRefusedAt() !== null) {
+                // Unnamed and refused for good: see the docblock.
+                try {
+                    $other->forceFill(['is_active' => false])->save();
+                    $retired++;
+                } catch (\Throwable $e) {
+                    Log::warning('sms.zoom could not retire a refused connection', [
+                        'connection_id' => $other->id,
+                    ]);
+                }
+            }
         }
 
         $connection = OAuthConnection::storeUserConnection(self::USER_PROVIDER, $tokens, $user, $metadata);
@@ -279,6 +302,7 @@ class ZoomSmsClient extends ZoomApiClient
             'connection_id' => $connection->id,
             'zoom_user_id' => $user['id'],
             'replaced' => $replaced,
+            'retired' => $retired,
         ]);
 
         return $connection;
@@ -815,8 +839,29 @@ class ZoomSmsClient extends ZoomApiClient
         }
 
         if (! is_array($tokens) || empty($tokens['access_token'])) {
+            $error = null;
+
+            try {
+                $error = method_exists($provider, 'lastTokenError') ? $provider->lastTokenError() : null;
+
+                // `invalid_grant` is the stored sign-in dead for good (revoked,
+                // rotated away, or expired at Zoom): only a new consent
+                // replaces it, so it is recorded on the row for the screens to
+                // say "reconnect". Anything else (`invalid_client` is OUR app
+                // secret, a network failure is nobody's) is not the
+                // connection's fault and stamps nothing.
+                if ($error === 'invalid_grant') {
+                    $connection->markRefreshRefused();
+                }
+            } catch (\Throwable $e) {
+                Log::warning('sms.zoom could not record a refused refresh', [
+                    'connection_id' => $connection->id,
+                ]);
+            }
+
             Log::error('sms.zoom token refresh was refused', [
                 'connection_id' => $connection->id,
+                'error' => is_string($error) ? $error : null,
             ]);
 
             return false;
