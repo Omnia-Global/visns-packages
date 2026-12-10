@@ -2,15 +2,24 @@
 
 namespace Visnsstudio\VisnsPackages\Tests\Platform\Messaging;
 
+use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Visnsstudio\VisnsPackages\Auth\ZoomSmsTwoFactorCodeSender;
+use Visnsstudio\VisnsPackages\Models\OAuthConnection;
+use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Models\SmsMessage;
 use Visnsstudio\VisnsPackages\Models\SmsSystemMessage;
 use Visnsstudio\VisnsPackages\Models\SmsThread;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsBulkPacing;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsLinePool;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsLineUsage;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsService;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsSystemResult;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsSystemSender;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsWebhookHandler;
 use Visnsstudio\VisnsPackages\Services\Zoom\ZoomSmsClient;
+use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
 use Visnsstudio\VisnsPackages\Tests\Fixtures\Messaging\FakeZoomSmsClient;
 
 /**
@@ -466,5 +475,352 @@ class MessagingSystemSendTest extends MessagingTestCase
         $this->assertSame('early-receipt-1', $record->fresh()->provider_message_id);
         $this->assertSame(0, SmsThread::query()->count());
         $this->assertSame(0, SmsMessage::query()->count());
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | 4.33.0: the outcome, the pool, the timeout
+    |--------------------------------------------------------------------------
+    */
+
+    /** What Zoom answers a send on each user's token; `ok` when unset. */
+    private array $zoomAnswers = [];
+
+    /** @var array<int, array> The options each faked request was sent with. */
+    private array $zoomOptions = [];
+
+    /**
+     * The real client on faked HTTP, with one house connection per Zoom user
+     * (`tok-<user>`), so a test can make one number refuse and another accept.
+     */
+    private function useRealZoomUsers(string ...$users): void
+    {
+        $this->app['config']->set('visns-packages.messaging.transport', 'zoom');
+        $this->app->forgetInstance(ZoomSmsClient::class);
+
+        foreach ($users as $user) {
+            OAuthConnection::storeUserConnection('zoom_sms', ['access_token' => 'tok-' . $user, 'expires_in' => 3600], ['id' => $user]);
+        }
+
+        Http::fake(function (HttpRequest $request, array $options) {
+            $token = substr($request->header('Authorization')[0] ?? '', strlen('Bearer '));
+            $user = substr($token, strlen('tok-'));
+
+            if (str_ends_with($request->url(), '/users/me')) {
+                return Http::response(['id' => $user]);
+            }
+
+            $this->zoomOptions[] = ['user' => $user, 'timeout' => $options['timeout'] ?? null];
+
+            $answer = $this->zoomAnswers[$user] ?? 'ok';
+
+            if ($answer instanceof \Closure) {
+                return $answer($request);
+            }
+
+            return match ($answer) {
+                '429' => Http::response(['code' => 429, 'message' => 'Too many requests'], 429, ['Retry-After' => '120']),
+                '7037' => Http::response(['code' => 7037, 'message' => '61412345678'], 400),
+                default => Http::response(['message_id' => 'msg-' . $user], 201),
+            };
+        });
+    }
+
+    private function codesLine(string $user, array $attributes = []): SmsLine
+    {
+        static $seq = 0;
+        $seq++;
+
+        $line = $this->line([], array_merge([
+            'phone_number' => '+6189375270' . ($seq % 10),
+            'zoom_user_id' => $user,
+        ], $attributes));
+
+        return app(SmsLinePool::class)->configure($line, ['pool_codes' => true]);
+    }
+
+    private function sentBy(): array
+    {
+        return array_column($this->zoomOptions, 'user');
+    }
+
+    public function test_a_plain_send_reports_its_outcome_and_line(): void
+    {
+        $this->useZoom();
+        $line = $this->line([], ['zoom_user_id' => 'zoom-user-9']);
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertSame(SmsSystemResult::OUTCOME_SENT, $result->outcome);
+        $this->assertSame($line->id, $result->lineId);
+        $this->assertSame(201, $result->httpCode);
+
+        // Construction from before 4.33.0 still works and reads sensibly.
+        $this->assertSame(SmsSystemResult::OUTCOME_UNAVAILABLE, (new SmsSystemResult(false, 'x'))->outcome);
+        $this->assertSame(SmsSystemResult::OUTCOME_SENT, (new SmsSystemResult(true))->outcome);
+        $this->assertSame(
+            SmsSystemResult::OUTCOME_INVALID_NUMBER,
+            $this->sender()->send('n/a', 'x', 'two_factor')->outcome
+        );
+    }
+
+    public function test_with_a_pool_codes_rotate_across_its_numbers(): void
+    {
+        $this->app['config']->set('visns-packages.messaging.transport', 'log');
+
+        $a = $this->codesLine('a');
+        $b = $this->codesLine('b');
+        $c = $this->codesLine('c');
+        $outside = $this->line(); // not in the pool: never used
+
+        $used = [];
+
+        foreach (['+61412000001', '+61412000002', '+61412000003', '+61412000004'] as $to) {
+            $result = $this->sender()->send($to, 'Your code is 123456', 'two_factor');
+            $this->assertTrue($result->ok);
+            $used[] = $result->lineId;
+        }
+
+        $this->assertSame([$a->id, $b->id, $c->id, $a->id], $used);
+        $this->assertSame(0, SmsSystemMessage::query()->where('line_id', $outside->id)->count());
+    }
+
+    public function test_an_exhausted_pool_is_throttled_and_writes_nothing(): void
+    {
+        $this->app['config']->set('visns-packages.messaging.transport', 'log');
+
+        $line = $this->codesLine('a');
+        app(SmsLinePool::class)->configure($line, ['daily_cap' => 2]);
+        $this->line(); // the resolver's line: NOT a fallback once a pool exists
+
+        SmsLineUsage::record($line->id, 2);
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertFalse($result->ok);
+        $this->assertSame(SmsSystemResult::OUTCOME_THROTTLED, $result->outcome);
+        $this->assertSame('No sending number has capacity left today', $result->error);
+        $this->assertNull($result->record);
+        $this->assertSame(0, SmsSystemMessage::query()->count());
+    }
+
+    public function test_a_429_cools_the_number_and_the_code_goes_out_on_another(): void
+    {
+        $this->useRealZoomUsers('alice', 'bob');
+        $a = $this->codesLine('alice');
+        $b = $this->codesLine('bob');
+
+        $this->zoomAnswers['alice'] = '429';
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertTrue($result->ok);
+        $this->assertSame(SmsSystemResult::OUTCOME_SENT, $result->outcome);
+        $this->assertSame($b->id, $result->lineId);
+        $this->assertSame(['alice', 'bob'], $this->sentBy());
+
+        $rows = SmsSystemMessage::query()->orderBy('id')->get();
+        $this->assertCount(2, $rows);
+        $this->assertSame([$a->id, $b->id], $rows->map(fn ($r) => (int) $r->line_id)->all());
+        $this->assertSame(SmsSystemMessage::STATUS_FAILED, $rows[0]->status);
+        $this->assertNotNull($rows[0]->error);
+        $this->assertSame(SmsSystemMessage::STATUS_SENT, $rows[1]->status);
+
+        // Cooled for as long as Zoom's Retry-After asked.
+        $until = app(SmsBulkPacing::class)->cooldownUntil($a->id);
+        $this->assertNotNull($until);
+        $this->assertEqualsWithDelta(120, now()->diffInSeconds($until), 2);
+
+        // Usage counted only on the number that sent.
+        $this->assertSame([$a->id => 0, $b->id => 1], SmsLineUsage::todayFor([$a->id, $b->id]));
+    }
+
+    public function test_a_configured_limit_code_is_throttled_and_cools_the_number(): void
+    {
+        $this->app['config']->set('visns-packages.messaging.zoom.limit_codes', [7020]);
+        $this->useRealZoomUsers('alice', 'bob');
+        $a = $this->codesLine('alice');
+        $b = $this->codesLine('bob');
+
+        $this->zoomAnswers['alice'] = fn () => Http::response(['code' => 7020, 'message' => 'Daily limit'], 400);
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['retry' => false]);
+
+        $this->assertSame(SmsSystemResult::OUTCOME_THROTTLED, $result->outcome);
+        $this->assertSame(400, $result->httpCode);
+        $this->assertSame($a->id, $result->lineId);
+        $this->assertSame(['alice'], $this->sentBy());
+        $this->assertNotNull(app(SmsBulkPacing::class)->cooldownUntil($a->id));
+        $this->assertNull(app(SmsBulkPacing::class)->cooldownUntil($b->id));
+    }
+
+    public function test_a_timeout_is_reported_and_never_retried(): void
+    {
+        $this->useRealZoomUsers('alice', 'bob');
+        $this->codesLine('alice');
+        $this->codesLine('bob');
+
+        $this->zoomAnswers['alice'] = Http::failedConnection('cURL error 28: Operation timed out after 3000 milliseconds');
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['timeout' => 3]);
+
+        $this->assertFalse($result->ok);
+        $this->assertSame(SmsSystemResult::OUTCOME_TIMEOUT, $result->outcome);
+        $this->assertSame(['alice'], $this->sentBy());
+        $this->assertSame(1, SmsSystemMessage::query()->count());
+
+        // The caller's limit reached the HTTP client.
+        $this->assertSame(3.0, (float) $this->zoomOptions[0]['timeout']);
+    }
+
+    public function test_without_a_timeout_option_the_default_applies(): void
+    {
+        $this->useRealZoomUsers('alice');
+        $this->codesLine('alice');
+
+        $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertSame(20, (int) $this->zoomOptions[0]['timeout']);
+    }
+
+    public function test_the_timeout_option_reaches_the_client(): void
+    {
+        $this->useZoom();
+        $this->line([], ['zoom_user_id' => 'zoom-user-9']);
+
+        $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['timeout' => 4.5]);
+        $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertSame(4.5, FakeZoomSmsClient::$sends[0]['timeout']);
+        // Never carried into the next send.
+        $this->assertNull(FakeZoomSmsClient::$sends[1]['timeout']);
+    }
+
+    public function test_an_opted_out_recipient_is_blocked_and_not_retried(): void
+    {
+        $this->useRealZoomUsers('alice', 'bob');
+        $this->codesLine('alice');
+        $this->codesLine('bob');
+
+        $this->zoomAnswers['alice'] = '7037';
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertSame(SmsSystemResult::OUTCOME_BLOCKED, $result->outcome);
+        $this->assertSame(400, $result->httpCode);
+        $this->assertSame(['alice'], $this->sentBy());
+        $this->assertSame(1, SmsSystemMessage::query()->count());
+    }
+
+    public function test_an_expired_connection_is_retried_on_another_number(): void
+    {
+        $this->useRealZoomUsers('bob');
+
+        // Alice's token is past its expiry and there is no refresh token.
+        OAuthConnection::storeUserConnection('zoom_sms', ['access_token' => 'tok-alice', 'expires_in' => -60], ['id' => 'alice']);
+
+        $a = $this->codesLine('alice');
+        $b = $this->codesLine('bob');
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertTrue($result->ok);
+        $this->assertSame($b->id, $result->lineId);
+        $this->assertSame(['bob'], $this->sentBy());
+
+        $rows = SmsSystemMessage::query()->orderBy('id')->get();
+        $this->assertSame([$a->id, $b->id], $rows->map(fn ($r) => (int) $r->line_id)->all());
+        $this->assertSame(SmsSystemMessage::STATUS_FAILED, $rows[0]->status);
+    }
+
+    public function test_retry_false_stops_after_the_first_number(): void
+    {
+        $this->useRealZoomUsers('alice', 'bob');
+        $this->codesLine('alice');
+        $this->codesLine('bob');
+
+        $this->zoomAnswers['alice'] = '429';
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['retry' => false]);
+
+        $this->assertSame(SmsSystemResult::OUTCOME_THROTTLED, $result->outcome);
+        $this->assertSame(429, $result->httpCode);
+        $this->assertSame(['alice'], $this->sentBy());
+    }
+
+    public function test_a_named_line_is_used_and_never_retried_elsewhere(): void
+    {
+        $this->useRealZoomUsers('alice', 'bob');
+        $this->codesLine('alice');
+        $b = $this->codesLine('bob');
+
+        $this->zoomAnswers['bob'] = '429';
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['line' => $b]);
+
+        $this->assertSame(SmsSystemResult::OUTCOME_THROTTLED, $result->outcome);
+        $this->assertSame($b->id, $result->lineId);
+        $this->assertSame(['bob'], $this->sentBy());
+        $this->assertSame(1, SmsSystemMessage::query()->count());
+    }
+
+    public function test_a_named_client_line_is_refused_and_nothing_is_written(): void
+    {
+        $this->useZoom();
+
+        $client = SmsLine::create([
+            'label' => 'Acme',
+            'phone_number' => '+61893752547',
+            'active' => true,
+            'client_id' => 7,
+            'zoom_user_id' => 'client-user',
+        ]);
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor', ['line' => $client]);
+
+        $this->assertFalse($result->ok);
+        $this->assertSame(SmsSystemResult::OUTCOME_REJECTED, $result->outcome);
+        $this->assertSame('Not a house line', $result->error);
+        $this->assertSame(0, SmsSystemMessage::query()->count());
+        $this->assertSame([], FakeZoomSmsClient::$sends);
+    }
+
+    public function test_no_transport_is_not_connected_and_a_pool_does_not_retry_it(): void
+    {
+        $this->app['config']->set('visns-packages.messaging.transport', 'null');
+
+        $this->codesLine('a');
+        $this->codesLine('b');
+
+        $result = $this->sender()->send('+61412345678', 'Your code is 123456', 'two_factor');
+
+        $this->assertSame(SmsSystemResult::OUTCOME_NOT_CONNECTED, $result->outcome);
+        $this->assertSame(1, SmsSystemMessage::query()->count());
+    }
+
+    /**
+     * The classifier, case by case.
+     */
+    public function test_outcome_of_reads_every_shape(): void
+    {
+        $this->app['config']->set('visns-packages.messaging.zoom.limit_codes', ['7020']);
+
+        $cases = [
+            [['success' => true, 'http_code' => 201], SmsSystemResult::OUTCOME_SENT],
+            [['success' => false, 'http_code' => 0, 'not_connected' => true], SmsSystemResult::OUTCOME_NOT_CONNECTED],
+            [['success' => false, 'http_code' => 400, 'data' => ['code' => 7037]], SmsSystemResult::OUTCOME_BLOCKED],
+            [['success' => false, 'http_code' => 429], SmsSystemResult::OUTCOME_THROTTLED],
+            [['success' => false, 'http_code' => 400, 'data' => ['code' => 7020]], SmsSystemResult::OUTCOME_THROTTLED],
+            [['success' => false, 'http_code' => 0, 'timed_out' => true], SmsSystemResult::OUTCOME_TIMEOUT],
+            [['success' => false, 'http_code' => 401], SmsSystemResult::OUTCOME_NOT_CONNECTED],
+            [['success' => false, 'http_code' => 0], SmsSystemResult::OUTCOME_UNAVAILABLE],
+            [['success' => false, 'http_code' => 503], SmsSystemResult::OUTCOME_UNAVAILABLE],
+            [['success' => false, 'http_code' => 404, 'data' => ['code' => 7639]], SmsSystemResult::OUTCOME_REJECTED],
+            [['success' => false, 'http_code' => 302], SmsSystemResult::OUTCOME_UNAVAILABLE],
+        ];
+
+        foreach ($cases as [$result, $expected]) {
+            $this->assertSame($expected, ZoomSmsErrors::outcomeOf($result), json_encode($result));
+        }
     }
 }

@@ -25,6 +25,13 @@ class ZoomApiClient
     protected string $baseUrl;
     protected string $tokenUrl;
 
+    /**
+     * A whole-request time limit for request(), in seconds (4.33.0). Null =
+     * curl's own defaults, which is what every request had before - so nothing
+     * that never sets it behaves any differently.
+     */
+    protected ?float $timeout = null;
+
     /** Package-prefixed so it cannot collide with an application's own keys. */
     private const CACHE_KEY_TOKEN = 'visns_zoom_oauth_token';
 
@@ -132,10 +139,15 @@ class ZoomApiClient
             $opts[CURLOPT_POSTFIELDS] = json_encode($body);
         }
 
+        if ($this->timeout !== null && $this->timeout > 0) {
+            $opts[CURLOPT_TIMEOUT_MS] = (int) ceil($this->timeout * 1000);
+        }
+
         curl_setopt_array($ch, $opts);
 
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $errno = curl_errno($ch);
         curl_close($ch);
 
         // 204 No Content is a success for PATCH
@@ -164,6 +176,7 @@ class ZoomApiClient
 
             $response = curl_exec($ch);
             $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $errno = curl_errno($ch);
             curl_close($ch);
 
             if ($httpCode >= 200 && $httpCode < 300) {
@@ -176,19 +189,44 @@ class ZoomApiClient
             }
         }
 
+        $data = $response ? json_decode($response, true) : null;
+
         Log::error('Zoom API request failed', [
             'method' => $method,
             'endpoint' => $endpoint,
             'http_code' => $httpCode,
-            'response' => $response,
-        ]);
+        ] + ($this->redactsFailureBody($method, $endpoint)
+            // A refused SMS send's body can be the recipient's number and
+            // nothing else (code 7037), so only Zoom's code is written down.
+            ? ['code' => is_array($data) && is_numeric($data['code'] ?? null) ? (int) $data['code'] : null]
+            : ['response' => $response]));
 
-        return [
+        $failure = [
             'success' => false,
             'http_code' => $httpCode,
-            'data' => $response ? json_decode($response, true) : null,
+            'data' => $data,
             'headers' => $received,
         ];
+
+        // curl's "operation timed out" (CURLE_OPERATION_TIMEDOUT). Added only
+        // when true, so every other failure keeps exactly the shape it had.
+        if ($errno === 28) {
+            $failure['timed_out'] = true;
+        }
+
+        return $failure;
+    }
+
+    /**
+     * Should a failed request to this endpoint be logged WITHOUT Zoom's body?
+     *
+     * No by default: for an account read the body is Zoom's own explanation,
+     * and the most useful thing in the log. ZoomSmsClient says yes for the SMS
+     * send, whose refusal body can be a recipient's phone number.
+     */
+    protected function redactsFailureBody(string $method, string $endpoint): bool
+    {
+        return false;
     }
 
     /**

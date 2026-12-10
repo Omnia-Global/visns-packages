@@ -5,6 +5,78 @@ Notable changes to `visnsstudio/visns-packages`.
 Entries before 4.15.0 were not kept in a file; the git log and the README's
 per-module sections are the record for those.
 
+## 4.33.0 — unreleased
+
+Several Zoom users can send for the house, every line counts what it sent
+today, and login codes rotate across a pool of numbers so no one Zoom user
+reaches its daily cap (about a thousand texts) while another sits idle. An
+installation that changes nothing sends exactly as before: the multi-user
+switch is off, and with no line in a pool a code goes out on the same line it
+always did. Run the two new migrations.
+
+### Added
+
+- **`2026_12_10_100000_create_sms_line_usage_table`** (`sms_line_usage`,
+  `messaging.tables.line_usage`): one row per line per day, unique
+  `(line_id, day)`, `day` in the application's timezone.
+- **`2026_12_10_100010_add_pool_to_sms_lines_table`**: `pool_codes`,
+  `pool_bulk` (both default false) and `daily_cap` (nullable) on `sms_lines`.
+  Not mass assignable (`SmsLine::POOL_COLUMNS`); written only by
+  `SmsLinePool::configure()`.
+- **Several house Zoom users** behind `messaging.zoom.multi_user` (default
+  **off**). With it on, the `zoom_sms` OAuth callback goes through
+  `ZoomSmsClient::storeHouseConnection()`: Zoom is asked who the token
+  belongs to first (`identify()`, `GET /users/me`), an unanswered question
+  changes nothing and fails the connect, and only that Zoom user's earlier
+  connection is replaced (`OAuthConnection::storeUserConnection()`). A house
+  line sends on its `oauth_connection_id` when that is an active house
+  `zoom_sms` row, else on the house connection whose token user is the line's
+  `zoom_user_id`, else on the newest house connection as before. With one
+  house connection nothing changes. The deauthorization webhook already
+  matched by Zoom user and is unchanged.
+- **`Services\Sms\SmsLineUsage`**: `record()`, `today()`, `todayFor()`.
+  Counted where Zoom accepted a send (all three `sendSms()` paths), on the log
+  transport and the system sender's log path, and for a text sent from the
+  Zoom app that the webhook records. Never for a refusal, never twice for a
+  confirmation of our own send. A no-op until migrated; never throws.
+- **`Services\Sms\SmsLinePool`**: roles `codes` and `bulk`; `members()`,
+  `eligible()` (drops cooling lines and lines at their cap, least used first),
+  `pick()` (least used, except a person's codes stay on the number that sent
+  their last one within `messaging.pool.sticky_margin`, 25), `capFor()`
+  (`daily_cap` else `messaging.pool.daily_cap`, 900; campaigns on a line that
+  also sends codes stop `messaging.pool.codes_reserve`, 300, short), and
+  `configure()`. A client's pool and the house's never share a number.
+  Campaign rotation is not wired in yet.
+- **`sms:pool`** (list; `add <number> --codes|--bulk [--cap=]`;
+  `remove <number> [--codes] [--bulk]`; `--dry-run`) and **`sms:connections`**
+  (the house's or `--client=`'s Zoom SMS connections, the Zoom user each is,
+  and the numbers that send on each; `--deactivate=<id> [--force]`). Neither
+  prints a token.
+- **`SmsSystemSender::send()` options**: `line` (a house line to send on, and
+  only that one; a client's line is refused, nothing written), `timeout`
+  (seconds) and `retry` (default true). With any house line in the codes pool
+  the text rotates across the pool, and an exhausted pool answers `throttled`
+  without writing a row. After a send that cannot have left the building
+  (throttled, not connected) it is tried ONCE more on another pool number,
+  with a row of its own; never after a timeout, a refusal or a block. A 429
+  cools the line for `Retry-After`; a code listed in
+  `messaging.zoom.limit_codes` (empty by default) cools it for 15 minutes.
+- **`SmsSystemResult::$outcome`** (`sent`, `blocked`, `throttled`,
+  `rejected`, `unavailable`, `timeout`, `not_connected`, `invalid_number`),
+  `$httpCode` and `$lineId`; existing construction keeps working.
+  `ZoomSmsErrors::outcomeOf()` is the one reading of a send result.
+- **`ZoomSmsClient::withTimeout()`**: the user-token send uses it instead of
+  20 s; the Server-to-Server path sets `CURLOPT_TIMEOUT_MS` only when it is
+  set. A timed-out send carries `timed_out: true`.
+- `ZoomSmsTransport::retryAfterFrom()`, `SchemaColumns::hasTable()`,
+  `ZoomSmsClient::sendingConnectionFor()`.
+
+### Changed
+
+- A refused SMS send is logged with its HTTP status and Zoom's code only,
+  never Zoom's body (a 7037 refusal's body is the recipient's number), on the
+  user-token path and on the Server-to-Server path for the send endpoint.
+
 ## 4.21.0 — unreleased
 
 ### Added

@@ -3,6 +3,7 @@
 namespace Visnsstudio\VisnsPackages\Support;
 
 use Illuminate\Support\Arr;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsSystemResult;
 
 /**
  * Zoom Phone SMS refusal codes, and the sentence each one means.
@@ -108,5 +109,99 @@ final class ZoomSmsErrors
     public static function blocksTheNumber(?int $code): bool
     {
         return $code === self::OPTED_OUT;
+    }
+
+    /**
+     * What a ZoomSmsClient::sendSms() result means, as one of
+     * SmsSystemResult's OUTCOME_* constants (4.33.0).
+     *
+     * The ONE reading of a send result into that vocabulary, so the system
+     * sender and anything after it cannot classify the same answer two ways.
+     * Checked in this order, because the earlier answers are the more
+     * specific:
+     *
+     *   success                      sent
+     *   `not_connected` flag         not_connected  (nothing was attempted)
+     *   code 7037                    blocked        (Zoom enforcing a STOP)
+     *   HTTP 429, or a code in
+     *   `messaging.zoom.limit_codes` throttled      (Zoom's daily cap speaks
+     *                                                as a code we cannot list
+     *                                                until we have seen it)
+     *   `timed_out` flag             timeout
+     *   HTTP 401                     not_connected  (the token is dead)
+     *   HTTP 0                       unavailable    (no answer at all)
+     *   5xx                          unavailable
+     *   other 4xx                    rejected
+     *   anything else                unavailable
+     *
+     * @param  array<string, mixed>  $result
+     */
+    public static function outcomeOf(array $result): string
+    {
+        if (($result['success'] ?? false) === true) {
+            return SmsSystemResult::OUTCOME_SENT;
+        }
+
+        if (($result['not_connected'] ?? false) === true) {
+            return SmsSystemResult::OUTCOME_NOT_CONNECTED;
+        }
+
+        $code = self::codeIn($result);
+        $status = (int) ($result['http_code'] ?? 0);
+
+        if ($code === self::OPTED_OUT) {
+            return SmsSystemResult::OUTCOME_BLOCKED;
+        }
+
+        if ($status === 429 || ($code !== null && in_array($code, self::limitCodes(), true))) {
+            return SmsSystemResult::OUTCOME_THROTTLED;
+        }
+
+        if (($result['timed_out'] ?? false) === true) {
+            return SmsSystemResult::OUTCOME_TIMEOUT;
+        }
+
+        if ($status === 401) {
+            return SmsSystemResult::OUTCOME_NOT_CONNECTED;
+        }
+
+        if ($status === 0 || $status >= 500) {
+            return SmsSystemResult::OUTCOME_UNAVAILABLE;
+        }
+
+        if ($status >= 400) {
+            return SmsSystemResult::OUTCOME_REJECTED;
+        }
+
+        return SmsSystemResult::OUTCOME_UNAVAILABLE;
+    }
+
+    /**
+     * Was this refusal Zoom's daily limit, spoken as a code rather than a 429?
+     *
+     * @param  array<string, mixed>  $result
+     */
+    public static function isLimitCode(array $result): bool
+    {
+        $code = self::codeIn($result);
+
+        return $code !== null && in_array($code, self::limitCodes(), true);
+    }
+
+    /**
+     * Zoom codes that mean "this user has sent its allowance". Empty by
+     * default: no such code has been confirmed against a live tenant, and a
+     * guessed one would retire a number over an unrelated refusal.
+     *
+     * @return array<int, int>
+     */
+    private static function limitCodes(): array
+    {
+        $codes = ModuleConfig::get('messaging.zoom.limit_codes', []);
+
+        return array_values(array_map(
+            'intval',
+            array_filter((array) $codes, static fn ($code): bool => is_numeric($code))
+        ));
     }
 }

@@ -20,6 +20,8 @@ use Visnsstudio\VisnsPackages\Middleware\VerifyStripeSignature;
 use Visnsstudio\VisnsPackages\Services\Billing\StripeIntegration;
 use Visnsstudio\VisnsPackages\Commands\SmsSimulateInboundCommand;
 use Visnsstudio\VisnsPackages\Commands\SmsSyncLinesCommand;
+use Visnsstudio\VisnsPackages\Commands\SmsConnectionsCommand;
+use Visnsstudio\VisnsPackages\Commands\SmsPoolCommand;
 use Visnsstudio\VisnsPackages\Commands\InstallChromiumCommand;
 use Visnsstudio\VisnsPackages\Commands\ReportBuilderUpgradeLegacyCommand;
 use Visnsstudio\VisnsPackages\Commands\MeilisearchConfigureCommand;
@@ -99,6 +101,8 @@ class VisnsPackagesServiceProvider extends ServiceProvider
             SmsSimulateInboundCommand::class,
             SmsPruneCommand::class,
             SmsSyncLinesCommand::class,
+            SmsConnectionsCommand::class,
+            SmsPoolCommand::class,
             SmsSendCampaignsCommand::class,
 
             // Email campaigns: the list sync and broadcast settling. Checks the

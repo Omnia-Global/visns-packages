@@ -42,6 +42,12 @@ class LogSmsTransport implements SmsTransport
 
         $id = 'log-' . Str::uuid()->toString();
 
+        // Counted as a real send would be (4.33.0), so a pool's rotation can
+        // be watched on a laptop with no Zoom account.
+        if ($thread?->line_id !== null) {
+            SmsLineUsage::record((int) $thread->line_id);
+        }
+
         $this->autoReply($message);
 
         return SmsSendResult::sent($id, ['transport' => 'log']);

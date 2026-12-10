@@ -225,6 +225,15 @@ class SmsWebhookHandler
             ]
         );
 
+        // A text somebody sent from the Zoom app never passed through
+        // ZoomSmsClient, but it used the same Zoom user's daily allowance, so it
+        // is counted here (4.33.0). Our own sends were counted when Zoom took
+        // them, which is why none of the branches above counts; a redelivery
+        // (null) was counted the first time.
+        if ($recorded !== null) {
+            SmsLineUsage::record((int) $line->id);
+        }
+
         return $recorded === null ? 'duplicate' : 'ok';
     }
 

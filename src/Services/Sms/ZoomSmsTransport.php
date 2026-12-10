@@ -97,8 +97,8 @@ class ZoomSmsTransport implements SmsTransport
         }
 
         $this->lastStatus = (int) ($result['http_code'] ?? 0);
-        $this->lastHeaders = $this->normaliseHeaders($result['headers'] ?? []);
-        $this->lastRetryAfter = $this->readRetryAfter($this->lastHeaders);
+        $this->lastHeaders = self::normaliseHeaders($result['headers'] ?? []);
+        $this->lastRetryAfter = self::readRetryAfter($this->lastHeaders);
 
         if (! ($result['success'] ?? false)) {
             $code = ZoomSmsErrors::codeIn($result);
@@ -160,6 +160,21 @@ class ZoomSmsTransport implements SmsTransport
     }
 
     /**
+     * `Retry-After` off a ZoomSmsClient result's `headers`, in seconds, or null.
+     *
+     * The same reading this transport makes, for a caller that holds a raw
+     * client result rather than a transport - SmsSystemSender cooling a line
+     * after a 429 (4.33.0). One reading, so the two cannot disagree about how
+     * long Zoom asked them to wait.
+     *
+     * @param  mixed  $headers
+     */
+    public static function retryAfterFrom($headers): ?int
+    {
+        return self::readRetryAfter(self::normaliseHeaders($headers));
+    }
+
+    /**
      * `Retry-After` in the two forms RFC 9110 allows, in seconds.
      *
      *   Retry-After: 120                                (delay-seconds)
@@ -172,7 +187,7 @@ class ZoomSmsTransport implements SmsTransport
      *
      * @param  array<string, array<int, string>>  $headers
      */
-    private function readRetryAfter(array $headers): ?int
+    private static function readRetryAfter(array $headers): ?int
     {
         $value = trim((string) ($headers['retry-after'][0] ?? ''));
 
@@ -209,7 +224,7 @@ class ZoomSmsTransport implements SmsTransport
      * @param  mixed  $headers
      * @return array<string, array<int, string>>
      */
-    private function normaliseHeaders($headers): array
+    private static function normaliseHeaders($headers): array
     {
         if (! is_array($headers)) {
             return [];

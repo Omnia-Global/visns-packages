@@ -32,10 +32,41 @@ class SmsLine extends Model
 
     protected $guarded = [];
 
+    /**
+     * The pool columns (4.33.0), which only Services\Sms\SmsLinePool::configure()
+     * writes - with forceFill(). Refused through mass assignment because the
+     * settings controller and any host screen that fills a line from a request
+     * would otherwise let a posted `pool_codes` put a number into the login
+     * code rotation.
+     */
+    public const POOL_COLUMNS = ['pool_codes', 'pool_bulk', 'daily_cap'];
+
     protected $casts = [
         'active' => 'boolean',
         'settings' => 'array',
+        'pool_codes' => 'boolean',
+        'pool_bulk' => 'boolean',
+        'daily_cap' => 'integer',
     ];
+
+    /**
+     * Everything stays mass assignable (`$guarded = []`) EXCEPT the pool
+     * columns.
+     *
+     * Done here rather than by listing them in `$guarded`: a non-empty
+     * `$guarded` makes Eloquent check every filled key against the table's
+     * column listing (cached per class for the life of the process), which
+     * would silently drop any key it does not find - a behaviour change for
+     * every caller that fills a line, for the sake of three columns.
+     */
+    public function isGuarded($key)
+    {
+        if (in_array(strtolower((string) $key), self::POOL_COLUMNS, true)) {
+            return true;
+        }
+
+        return parent::isGuarded($key);
+    }
 
     /**
      * Resolved here rather than in the constructor so static query builders see

@@ -2,12 +2,14 @@
 
 namespace Visnsstudio\VisnsPackages\Services\Zoom;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Visnsstudio\VisnsPackages\Models\OAuthConnection;
 use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Services\OAuthManager;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsLineUsage;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
 
@@ -68,6 +70,17 @@ use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
  * trade a message that arrives from a slightly unexpected number for no message
  * at all. The probe on Settings -> Integrations names the connected user for
  * exactly this reason: connecting as the wrong person is silent otherwise.
+ *
+ * ## Several house users (4.33.0)
+ *
+ * Zoom caps every user at about a thousand texts a day, so the house may
+ * connect SEVERAL Zoom users (`messaging.zoom.multi_user`, off by default:
+ * storeHouseConnection() keeps one row per Zoom user instead of one in all).
+ * A house line then sends on ITS OWN user's connection - the line's
+ * `oauth_connection_id` while that is an active house `zoom_sms` row, else the
+ * active house connection whose token user is the line's `zoom_user_id` -
+ * and only failing both on the newest house connection, exactly as before.
+ * With one house connection, every house line resolves to it as it always did.
  *
  * Exercised against the live tenant on 21 Aug 2026 with a Server-to-Server
  * OAuth app: `POST /phone/sms/messages` answered 201 with
@@ -152,6 +165,142 @@ class ZoomSmsClient extends ZoomApiClient
      * @return array{success: bool, http_code: int, data: mixed, not_connected?: bool}
      */
     public function sendSms(string $from, string $to, string $body, ?string $userId = null, ?SmsLine $line = null): array
+    {
+        $result = $this->dispatchSend($from, $to, $body, $userId, $line);
+
+        // The one place a real send is known to have been accepted, whichever
+        // of the three paths took it - counted against the line's daily cap
+        // (Services\Sms\SmsLineUsage, never throws).
+        if ($line !== null && ($result['success'] ?? false) === true) {
+            SmsLineUsage::record((int) $line->id);
+        }
+
+        return $result;
+    }
+
+    /**
+     * A whole-request time limit for the next sends, in seconds; null = the
+     * default (20 s on a user token, curl's own on the Server-to-Server path).
+     *
+     * For a login code: the person is looking at a spinner, and a provider that
+     * has not answered in a few seconds is better reported than waited on.
+     */
+    public function withTimeout(?float $seconds): static
+    {
+        $this->timeout = $seconds !== null && $seconds > 0 ? $seconds : null;
+
+        return $this;
+    }
+
+    /**
+     * The `zoom_sms` connection a send on this line would go out on - the
+     * rule sendSms() follows, for `sms:connections` to report. Null for a house
+     * line means the Server-to-Server app; for a client line, not connected.
+     */
+    public function sendingConnectionFor(SmsLine $line): ?OAuthConnection
+    {
+        return $this->userConnection($line);
+    }
+
+    /**
+     * Store a house `zoom_sms` connection for the Zoom user whose token this
+     * is, beside the house's other users' connections (4.33.0).
+     *
+     * Asks Zoom who the token belongs to FIRST: a connection that cannot say
+     * whose it is could not be matched to a line, and storing it anyway would
+     * be a row that replaces nothing and sends for nobody. So an unanswered
+     * `/users/me` returns null and changes nothing at all.
+     *
+     * Every other active house connection that does not yet know its own user
+     * is asked too (lazily, as a send would), so that reconnecting a user who
+     * connected before 4.33.0 replaces their old row rather than sitting
+     * beside it. A row that cannot answer is left as it is.
+     *
+     * @param  array<string, mixed>  $tokens    The provider's token answer.
+     * @param  array<string, mixed>  $metadata  Stored on the new row.
+     */
+    public function storeHouseConnection(array $tokens, array $metadata = []): ?OAuthConnection
+    {
+        $access = (string) ($tokens['access_token'] ?? '');
+
+        if ($access === '') {
+            return null;
+        }
+
+        $user = $this->identify($access);
+
+        if ($user === null) {
+            return null;
+        }
+
+        $replaced = 0;
+
+        try {
+            $others = OAuthConnection::query()
+                ->forClient(null)
+                ->where('provider', self::USER_PROVIDER)
+                ->where('is_active', true)
+                ->get();
+        } catch (\Throwable $e) {
+            $others = collect();
+        }
+
+        foreach ($others as $other) {
+            $known = trim((string) Arr::get((array) ($other->metadata ?? []), 'token_user.id', ''));
+
+            if ($known === '') {
+                try {
+                    $token = $this->userAccessToken($other);
+                    $known = $token !== null ? trim((string) ($this->tokenUser($other, $token)['id'] ?? '')) : '';
+                } catch (\Throwable $e) {
+                    $known = '';
+                }
+            }
+
+            if ($known !== '' && $known === $user['id']) {
+                $replaced++;
+            }
+        }
+
+        $connection = OAuthConnection::storeUserConnection(self::USER_PROVIDER, $tokens, $user, $metadata);
+
+        Log::info('sms.zoom house connection stored', [
+            'connection_id' => $connection->id,
+            'zoom_user_id' => $user['id'],
+            'replaced' => $replaced,
+        ]);
+
+        return $connection;
+    }
+
+    /**
+     * Who this access token belongs to, asked of Zoom (`GET /users/me`).
+     *
+     * Null on ANY failure - unreachable, refused, or an answer with no id.
+     *
+     * @return array{id: string, email: ?string}|null
+     */
+    public function identify(string $accessToken): ?array
+    {
+        $user = $this->fetchMe($accessToken);
+
+        if ($user === null || $user['id'] === '') {
+            return null;
+        }
+
+        return [
+            'id' => $user['id'],
+            'email' => $user['email'] !== '' ? $user['email'] : null,
+        ];
+    }
+
+    /**
+     * The send itself, on whichever path the line calls for. sendSms() wraps
+     * it only to count what Zoom accepted.
+     *
+     * @return array{success: bool, http_code: int, data: mixed, not_connected?: bool}
+     */
+    private function dispatchSend(string $from, string $to, string $body, ?string $userId, ?SmsLine $line): array
     {
         $this->sendingLine = $line;
 
@@ -466,8 +615,13 @@ class ZoomSmsClient extends ZoomApiClient
     /**
      * The `zoom_sms` connection a send on this line goes out on, or null.
      *
-     *   house line, or no line   the house's active connection (null = the
-     *                            Server-to-Server path, unchanged)
+     *   no line                  the house's newest active connection (null =
+     *                            the Server-to-Server path, unchanged)
+     *   house line               the line's `oauth_connection_id` while it is
+     *                            an active house `zoom_sms` row; else the active
+     *                            house connection whose token user is the
+     *                            line's `zoom_user_id` (newest first); else the
+     *                            house's newest active connection (4.33.0)
      *   client line              the line's own connection while it is active,
      *                            this client's and a `zoom_sms` one; otherwise
      *                            the client's active `zoom_sms` connection;
@@ -482,8 +636,12 @@ class ZoomSmsClient extends ZoomApiClient
     private function userConnection(?SmsLine $line = null): ?OAuthConnection
     {
         try {
-            if ($line === null || $line->isHouse()) {
+            if ($line === null) {
                 return OAuthConnection::getActiveConnection(self::USER_PROVIDER);
+            }
+
+            if ($line->isHouse()) {
+                return $this->houseConnection($line);
             }
 
             $clientId = (int) $line->client_id;
@@ -508,6 +666,52 @@ class ZoomSmsClient extends ZoomApiClient
 
             return null;
         }
+    }
+
+    /**
+     * A house line's connection - see userConnection().
+     *
+     * The pointer is checked rather than trusted, exactly as a client's is: a
+     * house line must never send on a client's token, nor on a deactivated
+     * row. The user match reads `metadata.token_user.id` in PHP; the house
+     * holds a handful of rows.
+     */
+    private function houseConnection(SmsLine $line): ?OAuthConnection
+    {
+        if ($line->oauth_connection_id !== null) {
+            $own = $line->connection;
+
+            if ($own instanceof OAuthConnection
+                && (bool) $own->is_active
+                && $own->provider === self::USER_PROVIDER
+                && $own->client_id === null
+            ) {
+                return $own;
+            }
+        }
+
+        $zoomUserId = trim((string) ($line->zoom_user_id ?? ''));
+
+        if ($zoomUserId !== '') {
+            $match = OAuthConnection::query()
+                ->forClient(null)
+                ->where('provider', self::USER_PROVIDER)
+                ->where('is_active', true)
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->get()
+                ->first(static fn (OAuthConnection $row): bool => trim((string) Arr::get(
+                    (array) ($row->metadata ?? []),
+                    'token_user.id',
+                    ''
+                )) === $zoomUserId);
+
+            if ($match !== null) {
+                return $match;
+            }
+        }
+
+        return OAuthConnection::getActiveConnection(self::USER_PROVIDER);
     }
 
     /**
@@ -607,30 +811,7 @@ class ZoomSmsClient extends ZoomApiClient
             return ['id' => (string) $cached['id'], 'email' => (string) ($cached['email'] ?? '')];
         }
 
-        try {
-            $response = Http::withToken($token)
-                ->timeout(10)
-                ->acceptJson()
-                ->get(rtrim($this->baseUrl, '/') . '/users/me');
-        } catch (\Throwable $e) {
-            Log::warning('sms.zoom could not read /users/me', ['error' => $e->getMessage()]);
-
-            return ['id' => '', 'email' => ''];
-        }
-
-        if (! $response->successful()) {
-            Log::warning('sms.zoom /users/me was refused', [
-                'status' => $response->status(),
-                'message' => $response->json('message'),
-            ]);
-
-            return ['id' => '', 'email' => ''];
-        }
-
-        $user = [
-            'id' => (string) ($response->json('id') ?? ''),
-            'email' => (string) ($response->json('email') ?? ''),
-        ];
+        $user = $this->fetchMe($token) ?? ['id' => '', 'email' => ''];
 
         if ($user['id'] !== '') {
             $connection->update([
@@ -641,6 +822,40 @@ class ZoomSmsClient extends ZoomApiClient
         }
 
         return $user;
+    }
+
+    /**
+     * `GET /users/me` on this token: the id and email, or null when Zoom could
+     * not be asked or refused. Shared by tokenUser() and identify().
+     *
+     * @return array{id: string, email: string}|null
+     */
+    private function fetchMe(string $token): ?array
+    {
+        try {
+            $response = Http::withToken($token)
+                ->timeout(10)
+                ->acceptJson()
+                ->get(rtrim($this->baseUrl, '/') . '/users/me');
+        } catch (\Throwable $e) {
+            Log::warning('sms.zoom could not read /users/me', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        if (! $response->successful()) {
+            Log::warning('sms.zoom /users/me was refused', [
+                'status' => $response->status(),
+                'message' => $response->json('message'),
+            ]);
+
+            return null;
+        }
+
+        return [
+            'id' => (string) ($response->json('id') ?? ''),
+            'email' => (string) ($response->json('email') ?? ''),
+        ];
     }
 
     /**
@@ -658,17 +873,27 @@ class ZoomSmsClient extends ZoomApiClient
     {
         try {
             $response = Http::withToken($token)
-                ->timeout(20)
+                ->timeout($this->timeout ?? 20)
                 ->acceptJson()
                 ->post(rtrim($this->baseUrl, '/') . $this->sendPath(), $body);
         } catch (\Throwable $e) {
             Log::error('sms.zoom user-token send threw', ['error' => $e->getMessage()]);
 
-            return [
+            $failure = [
                 'success' => false,
                 'http_code' => 0,
                 'data' => ['message' => 'Could not reach Zoom: ' . $e->getMessage()],
             ];
+
+            // A timeout is not "Zoom is down": the text may already be on its
+            // way, which is why the system sender never retries one elsewhere.
+            if ($e instanceof ConnectionException
+                && (str_contains($e->getMessage(), 'timed out') || str_contains($e->getMessage(), 'cURL error 28'))
+            ) {
+                $failure['timed_out'] = true;
+            }
+
+            return $failure;
         }
 
         // A 401 means the token died between the expiry check and the call.
@@ -687,9 +912,11 @@ class ZoomSmsClient extends ZoomApiClient
         }
 
         if (! $response->successful()) {
+            // The code, never the body: a 7037 refusal's body is the
+            // recipient's phone number and nothing else.
             Log::error('Zoom SMS send failed on the user token', [
                 'http_code' => $response->status(),
-                'response' => $response->body(),
+                'code' => ZoomSmsErrors::codeIn(['data' => $response->json()]),
             ]);
         }
 
@@ -703,6 +930,12 @@ class ZoomSmsClient extends ZoomApiClient
             // this shape takes `success`, `http_code` and `data` by name.
             'headers' => $response->headers(),
         ];
+    }
+
+    /** The SMS send's refusal body can be a phone number - see ZoomApiClient. */
+    protected function redactsFailureBody(string $method, string $endpoint): bool
+    {
+        return strtoupper($method) === 'POST' && $endpoint === $this->sendPath();
     }
 
     private function sendPath(): string

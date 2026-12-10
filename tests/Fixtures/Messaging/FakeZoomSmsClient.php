@@ -54,6 +54,9 @@ class FakeZoomSmsClient extends ZoomSmsClient
             'body' => $body,
             'user_id' => $userId,
             'line_id' => $line?->id,
+            // What withTimeout() last set: proves a caller's limit reached the
+            // client (4.33.0).
+            'timeout' => $this->timeout,
             // The real body builder, not a copy of it - so the test pins the
             // shape that would actually go to Zoom.
             'request' => $this->sendBody($from, $to, $body, $userId),

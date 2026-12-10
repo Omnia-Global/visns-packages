@@ -9,6 +9,7 @@ use Visnsstudio\VisnsPackages\Models\SmsSystemMessage;
 use Visnsstudio\VisnsPackages\Services\Zoom\ZoomSmsClient;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Visnsstudio\VisnsPackages\Support\PhoneNumber;
+use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
 
 /**
  * Application-originated texts: login codes, portal OTPs, anything the software
@@ -28,6 +29,17 @@ use Visnsstudio\VisnsPackages\Support\PhoneNumber;
  * would helpfully thread the login code it has never seen before as "an
  * outbound from the Zoom app". The provider id written here is what that guard
  * matches on, which is why the row is written before the provider is called.
+ *
+ * ## Which number (4.33.0)
+ *
+ * When any house line is in the login-code pool (SmsLinePool::ROLE_CODES), a
+ * text goes out on the pool's least-used number with room left today, and
+ * fails as `throttled` - writing nothing - when none has. With no line in the
+ * pool it goes out on SmsLineResolver's line exactly as before, so an
+ * installation that never flags a line sees no difference. A caller may name
+ * the line itself (`line` option). One retry on another pool number follows a
+ * send that cannot have left the building (throttled, not connected); the
+ * result's `outcome` says which of a closed set of things happened.
  *
  * NOTHING here throws. A caller that must refuse on failure (the two-factor
  * sender does) decides that from the result; a caller that must not (a
@@ -52,9 +64,25 @@ class SmsSystemSender
      *                           'portal_otp', or whatever the application calls
      *                           its own. Free-form, and the only thing an
      *                           auditor can group these rows by.
+     * @param  array{line?: SmsLine, timeout?: float|int, retry?: bool}  $options
+     *         `line`     send on exactly this HOUSE line, never another (4.33.0)
+     *         `timeout`  seconds the provider may take before the send is
+     *                    reported as a timeout
+     *         `retry`    allow ONE retry on another pool number when the first
+     *                    could not send at all (default true)
      */
-    public function send(string $to, string $body, string $purpose): SmsSystemResult
+    public function send(string $to, string $body, string $purpose, array $options = []): SmsSystemResult
     {
+        $chosen = $options['line'] ?? null;
+
+        if ($chosen !== null && (! $chosen instanceof SmsLine || ! $chosen->isHouse())) {
+            // A client's number sending the application's own codes would be a
+            // stranger's business texting our users - see SmsLineResolver.
+            Log::warning('sms.system send was given a line that is not the house\'s', ['purpose' => $purpose]);
+
+            return SmsSystemResult::failed('Not a house line', null, SmsSystemResult::OUTCOME_REJECTED);
+        }
+
         $e164 = PhoneNumber::toE164(
             $to,
             (string) ModuleConfig::get('messaging.default_country', 'AU')
@@ -66,19 +94,89 @@ class SmsSystemSender
             // table an auditor reads.
             Log::warning('sms.system send has an unusable number', ['purpose' => $purpose]);
 
-            return SmsSystemResult::failed('unusable number');
+            return SmsSystemResult::failed('unusable number', null, SmsSystemResult::OUTCOME_INVALID_NUMBER);
         }
 
-        $line = SmsLineResolver::resolve();
+        $timeout = isset($options['timeout']) && is_numeric($options['timeout']) && (float) $options['timeout'] > 0
+            ? (float) $options['timeout']
+            : null;
+        $retry = (bool) ($options['retry'] ?? true);
 
-        if ($line === null) {
-            Log::warning('sms.system send has no line to send from', [
-                'purpose' => $purpose,
-            ]);
+        $pool = app(SmsLinePool::class);
+        $fromPool = false;
 
-            return SmsSystemResult::failed('No SMS line is configured');
+        if ($chosen !== null) {
+            $line = $chosen;
+        } elseif ($pool->hasMembers(SmsLinePool::ROLE_CODES, null)) {
+            // A pool is configured: rotate across it, and when every number
+            // in it has used today's allowance say so rather than quietly
+            // falling back to a line the administrator deliberately left out.
+            $line = $pool->pick(SmsLinePool::ROLE_CODES, null, $e164);
+
+            if ($line === null) {
+                Log::warning('sms.system pool exhausted', ['purpose' => $purpose]);
+
+                return SmsSystemResult::failed(
+                    'No sending number has capacity left today',
+                    null,
+                    SmsSystemResult::OUTCOME_THROTTLED
+                );
+            }
+
+            $fromPool = true;
+        } else {
+            // No pool: exactly the one line this always sent on.
+            $line = SmsLineResolver::resolve();
+
+            if ($line === null) {
+                Log::warning('sms.system send has no line to send from', [
+                    'purpose' => $purpose,
+                ]);
+
+                return SmsSystemResult::failed(
+                    'No SMS line is configured',
+                    null,
+                    SmsSystemResult::OUTCOME_NOT_CONNECTED
+                );
+            }
         }
 
+        $result = $this->attempt($line, $e164, $body, $purpose, $timeout);
+
+        // ONE retry on another number, and only when the first attempt cannot
+        // have delivered anything: Zoom said "too many" or the line's
+        // connection was unusable. Never after a timeout (the code may already
+        // be on the phone, and two codes is a support call), never after a
+        // refusal that would be the same on every number, and never on a line
+        // the caller chose or the resolver's single line. A transport that is
+        // not Zoom at all is not connected on every number alike.
+        if ($retry
+            && $fromPool
+            && in_array($result->outcome, [SmsSystemResult::OUTCOME_THROTTLED, SmsSystemResult::OUTCOME_NOT_CONNECTED], true)
+            && $this->sms->transportName() === 'zoom'
+        ) {
+            $second = $pool->pick(SmsLinePool::ROLE_CODES, null, $e164, [(int) $line->id]);
+
+            if ($second !== null) {
+                Log::info('sms.system retrying on another pool number', [
+                    'purpose' => $purpose,
+                    'first_line_id' => $line->id,
+                    'second_line_id' => $second->id,
+                    'outcome' => $result->outcome,
+                ]);
+
+                return $this->attempt($second, $e164, $body, $purpose, $timeout);
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * One row, one send, on one line.
+     */
+    private function attempt(SmsLine $line, string $e164, string $body, string $purpose, ?float $timeout): SmsSystemResult
+    {
         // Written BEFORE the provider is contacted, for two reasons: a provider
         // that accepts the text and then times out must not leave no trace of a
         // code the user is about to type in, and the webhook guard needs a row
@@ -91,7 +189,7 @@ class SmsSystemSender
             'status' => SmsSystemMessage::STATUS_QUEUED,
         ]);
 
-        return $this->deliver($record, $line, $e164, $body, $purpose);
+        return $this->deliver($record, $line, $e164, $body, $purpose, $timeout);
     }
 
     /**
@@ -109,12 +207,13 @@ class SmsSystemSender
         SmsLine $line,
         string $to,
         string $body,
-        string $purpose
+        string $purpose,
+        ?float $timeout = null
     ): SmsSystemResult {
         $transport = $this->sms->transportName();
 
         if ($transport === 'zoom') {
-            return $this->viaZoom($record, $line, $to, $body, $purpose);
+            return $this->viaZoom($record, $line, $to, $body, $purpose, $timeout);
         }
 
         if ($transport === 'log') {
@@ -124,7 +223,10 @@ class SmsSystemSender
         return $this->finishFailed(
             $record,
             'SMS is not connected',
-            SmsSystemMessage::STATUS_NOT_CONNECTED
+            SmsSystemMessage::STATUS_NOT_CONNECTED,
+            SmsSystemResult::OUTCOME_NOT_CONNECTED,
+            null,
+            $line
         );
     }
 
@@ -136,18 +238,25 @@ class SmsSystemSender
         SmsLine $line,
         string $to,
         string $body,
-        string $purpose
+        string $purpose,
+        ?float $timeout = null
     ): SmsSystemResult {
         try {
             $client = app(ZoomSmsClient::class);
+
+            // Set on every send, null included, so a client instance something
+            // else bound for the request never carries one send's limit into
+            // the next.
+            $client->withTimeout($timeout);
 
             $result = $client->sendSms(
                 (string) $line->phone_number,
                 $to,
                 $body,
                 $line->zoom_user_id !== null ? (string) $line->zoom_user_id : null,
-                // Always a house line (SmsLineResolver answers nothing else),
-                // passed so the client says so rather than assuming it.
+                // Always a house line (the pool, the resolver and the `line`
+                // option answer nothing else), passed so the client sends on
+                // that line's own Zoom user.
                 $line
             );
         } catch (\Throwable $e) {
@@ -160,16 +269,67 @@ class SmsSystemSender
                 'error' => $e->getMessage(),
             ]);
 
-            return $this->finishFailed($record, 'Could not reach Zoom: ' . $e->getMessage());
+            return $this->finishFailed(
+                $record,
+                'Could not reach Zoom: ' . $e->getMessage(),
+                SmsSystemMessage::STATUS_FAILED,
+                SmsSystemResult::OUTCOME_UNAVAILABLE,
+                null,
+                $line
+            );
         }
 
-        if (! ($result['success'] ?? false)) {
-            return $this->finishFailed($record, $client->errorMessage($result));
+        $outcome = ZoomSmsErrors::outcomeOf($result);
+        $status = (int) ($result['http_code'] ?? 0);
+
+        if ($outcome === SmsSystemResult::OUTCOME_SENT) {
+            $raw = is_array($result['data'] ?? null) ? $result['data'] : [];
+
+            return $this->finishSent($record, $this->providerId($raw), $line, $status > 0 ? $status : null);
         }
 
-        $raw = is_array($result['data'] ?? null) ? $result['data'] : [];
+        if ($outcome === SmsSystemResult::OUTCOME_THROTTLED) {
+            $this->coolDown($line, $result, $status);
+        }
 
-        return $this->finishSent($record, $this->providerId($raw));
+        return $this->finishFailed(
+            $record,
+            $client->errorMessage($result),
+            SmsSystemMessage::STATUS_FAILED,
+            $outcome,
+            $status > 0 ? $status : null,
+            $line
+        );
+    }
+
+    /**
+     * Take a throttled line out of the rotation for a while - the same
+     * per-line cooldown campaigns honour, so a pool and a campaign agree on
+     * which numbers Zoom has asked to slow down.
+     *
+     * A 429 waits for as long as `Retry-After` says (read the way the
+     * transport reads it). A configured daily-limit code really means "until
+     * tomorrow", which the cooldown cannot say (it stops at fifteen minutes);
+     * fifteen minutes it is, and the usage counter does the rest.
+     *
+     * @param  array<string, mixed>  $result
+     */
+    private function coolDown(SmsLine $line, array $result, int $status): void
+    {
+        try {
+            $pacing = app(SmsBulkPacing::class);
+
+            if ($status === 429) {
+                $pacing->cool((int) $line->id, ZoomSmsTransport::retryAfterFrom($result['headers'] ?? []));
+            } elseif (ZoomSmsErrors::isLimitCode($result)) {
+                $pacing->cool((int) $line->id, SmsBulkPacing::MAX_COOLDOWN_SECONDS);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('sms.system could not cool the line', [
+                'line_id' => $line->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     /**
@@ -193,13 +353,21 @@ class SmsSystemSender
             'system_message_id' => $record->id,
         ]);
 
+        // Counted as a real send would be, so a pool's rotation shows on a
+        // laptop with no Zoom account.
+        SmsLineUsage::record((int) $line->id);
+
         // Derived from the row rather than random so the id in the log line and
         // the id in the table are the same string.
-        return $this->finishSent($record, 'log-' . $record->id);
+        return $this->finishSent($record, 'log-' . $record->id, $line);
     }
 
-    private function finishSent(SmsSystemMessage $record, ?string $providerMessageId): SmsSystemResult
-    {
+    private function finishSent(
+        SmsSystemMessage $record,
+        ?string $providerMessageId,
+        ?SmsLine $line = null,
+        ?int $httpCode = null
+    ): SmsSystemResult {
         // The webhook may already have claimed the row (see
         // SmsWebhookHandler::systemMessage()); its id and status win.
         $record->refresh();
@@ -213,20 +381,23 @@ class SmsSystemSender
             'sent_at' => $record->sent_at ?? now(),
         ])->save();
 
-        return SmsSystemResult::sent($providerMessageId, $record);
+        return SmsSystemResult::sent($providerMessageId, $record, $line?->id, $httpCode);
     }
 
     private function finishFailed(
         SmsSystemMessage $record,
         string $error,
-        string $status = SmsSystemMessage::STATUS_FAILED
+        string $status = SmsSystemMessage::STATUS_FAILED,
+        string $outcome = SmsSystemResult::OUTCOME_UNAVAILABLE,
+        ?int $httpCode = null,
+        ?SmsLine $line = null
     ): SmsSystemResult {
         $record->forceFill([
             'status' => $status,
             'error' => $error,
         ])->save();
 
-        return SmsSystemResult::failed($error, $record);
+        return SmsSystemResult::failed($error, $record, $outcome, $httpCode, $line?->id);
     }
 
     /**

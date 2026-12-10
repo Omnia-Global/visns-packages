@@ -5,6 +5,7 @@ namespace Visnsstudio\VisnsPackages\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Support\Arr;
 use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 
 /**
@@ -179,6 +180,81 @@ class OAuthConnection extends Model
             'scopes' => $tokenData['scope'] ?? [],
             'is_active' => true,
             'metadata' => $metadata,
+            'sync_status' => 'pending',
+        ]);
+    }
+
+    /**
+     * Store a connection for ONE provider user, beside the owner's others.
+     *
+     * storeConnection() keeps one active row per owner and provider, which is
+     * right for every integration that is one account. Zoom SMS is not: Zoom
+     * sends a text only on the token of the user who holds the number (error
+     * 7639 otherwise) and caps each user at about a thousand a day, so the house
+     * needs a connection PER Zoom user. Connecting a second user must therefore
+     * leave the first one's row alone, and reconnecting the same user must
+     * replace that user's row only.
+     *
+     * The user is matched on `metadata.token_user.id`, compared in PHP after a
+     * trim: a JSON path in SQL reads differently on SQLite, MySQL and MariaDB,
+     * and an owner holds a handful of rows, not thousands.
+     *
+     * @param  array{id?: mixed, email?: mixed}  $tokenUser  Who the token belongs to.
+     * @param  int|null  $clientId  Null = the house's; an id = that client's.
+     */
+    public static function storeUserConnection(
+        string $provider,
+        array $tokenData,
+        array $tokenUser,
+        array $metadata = [],
+        ?int $clientId = null
+    ): self {
+        // The same refusal as storeConnection(): a client's row with nowhere to
+        // say whose it is would be stored as the house's.
+        if ($clientId !== null && ! SchemaColumns::has((new static())->getTable(), 'client_id')) {
+            throw new \RuntimeException(
+                'oauth_connections has no client_id column; run the visns-packages 4.19.0 migration.'
+            );
+        }
+
+        $userId = trim((string) ($tokenUser['id'] ?? ''));
+        $email = trim((string) ($tokenUser['email'] ?? ''));
+
+        if ($userId !== '') {
+            $same = static::query()
+                ->forClient($clientId)
+                ->where('provider', $provider)
+                ->where('is_active', true)
+                ->get()
+                ->filter(static fn (self $row): bool => trim((string) Arr::get(
+                    (array) ($row->metadata ?? []),
+                    'token_user.id',
+                    ''
+                )) === $userId);
+
+            foreach ($same as $row) {
+                $row->forceFill(['is_active' => false])->save();
+            }
+        }
+
+        $owner = $clientId !== null ? ['client_id' => $clientId] : [];
+
+        return static::create($owner + [
+            'provider' => $provider,
+            'access_token' => $tokenData['access_token'],
+            'refresh_token' => $tokenData['refresh_token'] ?? null,
+            'expires_at' => isset($tokenData['expires_in'])
+                ? now()->addSeconds($tokenData['expires_in'])
+                : null,
+            'scopes' => $tokenData['scope'] ?? [],
+            'is_active' => true,
+            'metadata' => array_merge($metadata, [
+                'token_user' => [
+                    'id' => $userId,
+                    'email' => $email !== '' ? $email : null,
+                    'fetched_at' => now()->toIso8601String(),
+                ],
+            ]),
             'sync_status' => 'pending',
         ]);
     }

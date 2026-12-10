@@ -4,6 +4,8 @@ namespace Visnsstudio\VisnsPackages\Services;
 
 use Visnsstudio\VisnsPackages\Contracts\OAuthProvider;
 use Visnsstudio\VisnsPackages\Models\OAuthConnection;
+use Visnsstudio\VisnsPackages\Services\Zoom\ZoomSmsClient;
+use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
@@ -130,10 +132,26 @@ class OAuthManager
             }
 
             // Store connection
-            $connection = OAuthConnection::storeConnection($provider, $tokens, [
-                'connected_at' => now(),
-                'provider_name' => $providerInstance->getDisplayName(),
-            ]);
+            if ($provider === ZoomSmsClient::USER_PROVIDER
+                && (bool) ModuleConfig::get('messaging.zoom.multi_user', false)
+            ) {
+                // Several house Zoom users (4.33.0): one row per Zoom user, so
+                // connecting a second user keeps the first sending. Only once
+                // Zoom has said whose token this is - see storeHouseConnection().
+                $connection = app(ZoomSmsClient::class)->storeHouseConnection($tokens, [
+                    'connected_at' => now(),
+                    'provider_name' => $providerInstance->getDisplayName(),
+                ]);
+
+                if ($connection === null) {
+                    throw new \Exception('Zoom did not say which user this is, so nothing was changed. Try connecting again.');
+                }
+            } else {
+                $connection = OAuthConnection::storeConnection($provider, $tokens, [
+                    'connected_at' => now(),
+                    'provider_name' => $providerInstance->getDisplayName(),
+                ]);
+            }
 
             Log::info("OAuth connection established for {$provider}", [
                 'connection_id' => $connection->id,
