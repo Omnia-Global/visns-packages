@@ -2,10 +2,13 @@
 
 namespace Visnsstudio\VisnsPackages\Controllers;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Visnsstudio\VisnsPackages\Models\SmsTemplate;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
+use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 use Visnsstudio\VisnsPackages\Support\SmsAccess;
+use Visnsstudio\VisnsPackages\Support\SmsSegments;
 
 /**
  * Canned SMS bodies.
@@ -17,9 +20,60 @@ use Visnsstudio\VisnsPackages\Support\SmsAccess;
  * Deliberately no placeholder engine. A templated SMS gets edited before it is
  * sent anyway, and a merge field that silently resolved to an empty string in a
  * client's text would be worse than no template at all.
+ *
+ * ## Whose templates (4.34.0)
+ *
+ * Three protected hooks, mirroring SmsCampaignController's, and every action
+ * goes through them:
+ *
+ *   templateQuery()       the templates this controller lists and edits (the
+ *                         house's); one outside it is the same 404 as one
+ *                         that never existed
+ *   templateOwner()       what a new template is stamped with (the house)
+ *   mayManageTemplates()  who may write, and see inactive ones (Messaging
+ *                         Manage)
+ *
+ * So a host gives a client their own templates by extending this class and
+ * pointing the hooks at that client; the house's routes keep exactly what they
+ * had.
  */
 class SmsTemplateController extends \App\Http\Controllers\Controller
 {
+    /* ---------------------------------------------------------------------
+     | Scoping hooks - see the class docblock
+     | ------------------------------------------------------------------- */
+
+    /**
+     * The templates this controller may list and act on: the house's. A
+     * client's own (client_id set) belong to the host application's screen for
+     * that client, not to the practice's.
+     */
+    protected function templateQuery(Request $request): Builder
+    {
+        return SmsTemplate::query()->house();
+    }
+
+    /**
+     * What a new template is stamped with. The house's is `client_id` null,
+     * when the 4.19.0 column exists at all.
+     *
+     * @return array<string, mixed>
+     */
+    protected function templateOwner(Request $request): array
+    {
+        return SchemaColumns::has((new SmsTemplate())->getTable(), 'client_id')
+            ? ['client_id' => null]
+            : [];
+    }
+
+    /**
+     * May this caller write templates (and see the inactive ones)?
+     */
+    protected function mayManageTemplates(Request $request): bool
+    {
+        return SmsAccess::manages($request->user());
+    }
+
     /**
      * Every active template, in the order the practice arranged them.
      *
@@ -28,11 +82,9 @@ class SmsTemplateController extends \App\Http\Controllers\Controller
      */
     public function index(Request $request)
     {
-        $manages = SmsAccess::manages($request->user());
+        $manages = $this->mayManageTemplates($request);
 
-        // The house's templates. A client's own (client_id set) belong to the
-        // host application's screen for that client, not to the practice's.
-        $query = SmsTemplate::query()->house();
+        $query = $this->templateQuery($request);
 
         if (! $manages || ! $request->boolean('include_inactive')) {
             $query->where('active', true);
@@ -54,12 +106,16 @@ class SmsTemplateController extends \App\Http\Controllers\Controller
 
         $data = $this->validated($request);
 
-        $template = SmsTemplate::create([
+        // The owner through forceFill, never from the request: whose template
+        // this is is the hook's answer, not something a caller can post.
+        $template = new SmsTemplate();
+
+        $template->forceFill([
             'name' => $data['name'],
             'body' => $data['body'],
             'active' => $data['active'] ?? true,
             'sort' => $data['sort'] ?? 0,
-        ]);
+        ] + $this->templateOwner($request))->save();
 
         return response()->json($this->row($template), 201);
     }
@@ -68,7 +124,7 @@ class SmsTemplateController extends \App\Http\Controllers\Controller
     {
         $this->requireManage($request);
 
-        $template = SmsTemplate::query()->house()->find($id);
+        $template = $this->templateQuery($request)->find($id);
 
         if ($template === null) {
             abort(404, 'Not found.');
@@ -96,7 +152,7 @@ class SmsTemplateController extends \App\Http\Controllers\Controller
     {
         $this->requireManage($request);
 
-        $template = SmsTemplate::query()->house()->find($id);
+        $template = $this->templateQuery($request)->find($id);
 
         if ($template === null) {
             abort(404, 'Not found.');
@@ -118,12 +174,21 @@ class SmsTemplateController extends \App\Http\Controllers\Controller
             'body' => $template->body,
             'active' => (bool) $template->active,
             'sort' => (int) $template->sort,
+            // "1 text" / "2 texts" (4.34.0), so no screen counts segments.
+            'segments_label' => $this->segmentsLabel((string) $template->body),
         ];
+    }
+
+    private function segmentsLabel(string $body): string
+    {
+        $segments = SmsSegments::count($body);
+
+        return sprintf('%d %s', $segments, $segments === 1 ? 'text' : 'texts');
     }
 
     private function requireManage(Request $request): void
     {
-        if (! SmsAccess::manages($request->user())) {
+        if (! $this->mayManageTemplates($request)) {
             abort(403, 'Only a messaging administrator can change templates.');
         }
     }

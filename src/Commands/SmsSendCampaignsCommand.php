@@ -72,6 +72,14 @@ class SmsSendCampaignsCommand extends Command
             return self::SUCCESS;
         }
 
+        if ($counts['quiet'] ?? false) {
+            // Quiet hours (4.34.0): nothing was due to go, and nothing waiting
+            // was touched. Said, so a log of zeros is not read as an empty queue.
+            $this->line('Quiet hours; nothing sent. Sending campaigns carry on when the window opens.');
+
+            return self::SUCCESS;
+        }
+
         // The budget REPORTED is the one the run was actually held to, not the
         // one it was asked for: SmsBulkPacing clamps it so a run's sends and
         // its sleeps fit inside the scheduler's minute, and a line reading

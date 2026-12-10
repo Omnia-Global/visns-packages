@@ -37,7 +37,8 @@ use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
  * fails as `throttled` - writing nothing - when none has. With no line in the
  * pool it goes out on SmsLineResolver's line exactly as before, so an
  * installation that never flags a line sees no difference. A caller may name
- * the line itself (`line` option). One retry on another pool number follows a
+ * the line itself (`line` option), and a campaign test (4.34.0) may name a
+ * client's own line with `any_owner`. One retry on another pool number follows a
  * send that cannot have left the building (throttled, not connected); the
  * result's `outcome` says which of a closed set of things happened.
  *
@@ -64,8 +65,13 @@ class SmsSystemSender
      *                           'portal_otp', or whatever the application calls
      *                           its own. Free-form, and the only thing an
      *                           auditor can group these rows by.
-     * @param  array{line?: SmsLine, timeout?: float|int, retry?: bool}  $options
+     * @param  array{line?: SmsLine, any_owner?: bool, timeout?: float|int, retry?: bool}  $options
      *         `line`     send on exactly this HOUSE line, never another (4.33.0)
+     *         `any_owner` with `line`: the line may be a client's own too
+     *                    (4.34.0). Only for a caller already acting for that
+     *                    line's owner - a campaign test from the campaign's
+     *                    own number - never for the application's own codes.
+     *                    A named line is never retried on another either way.
      *         `timeout`  seconds the provider may take before the send is
      *                    reported as a timeout
      *         `retry`    allow ONE retry on another pool number when the first
@@ -74,8 +80,9 @@ class SmsSystemSender
     public function send(string $to, string $body, string $purpose, array $options = []): SmsSystemResult
     {
         $chosen = $options['line'] ?? null;
+        $anyOwner = (bool) ($options['any_owner'] ?? false);
 
-        if ($chosen !== null && (! $chosen instanceof SmsLine || ! $chosen->isHouse())) {
+        if ($chosen !== null && (! $chosen instanceof SmsLine || (! $anyOwner && ! $chosen->isHouse()))) {
             // A client's number sending the application's own codes would be a
             // stranger's business texting our users - see SmsLineResolver.
             Log::warning('sms.system send was given a line that is not the house\'s', ['purpose' => $purpose]);
@@ -254,9 +261,10 @@ class SmsSystemSender
                 $to,
                 $body,
                 $line->zoom_user_id !== null ? (string) $line->zoom_user_id : null,
-                // Always a house line (the pool, the resolver and the `line`
-                // option answer nothing else), passed so the client sends on
-                // that line's own Zoom user.
+                // A house line (the pool, the resolver and the `line` option
+                // answer nothing else) unless a campaign test named a client's
+                // own with `any_owner`; passed so the client sends on that
+                // line's own Zoom user, or the client's own connection.
                 $line
             );
         } catch (\Throwable $e) {

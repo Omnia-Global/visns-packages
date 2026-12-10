@@ -5,6 +5,54 @@ Notable changes to `visnsstudio/visns-packages`.
 Entries before 4.15.0 were not kept in a file; the git log and the README's
 per-module sections are the record for those.
 
+## 4.34.0 — 2026-12-11
+
+Four tools for SMS campaigns and client-owned templates. No migration; two
+config keys, both with defaults in code.
+
+A campaign can be tested: `POST {base}/campaigns/{id}/test` with `{to}` texts
+that number exactly what the first recipient would receive (same renderer,
+their merge values, the footer), from the campaign's own line and no other. It
+is a real text, counted in `SmsLineUsage` and recorded in
+`sms_system_messages` as `campaign_test`, but it makes no thread and touches no
+recipient, counter or status. A cancelled campaign is 409; an unreadable,
+non-mobile or opted-out number is 422 on `to`; more than five tests of one
+campaign by one person in ten minutes is 429. A send that did not go answers
+`200 {ok: false, reason}`. To make this possible `SmsSystemSender::send()`
+takes `any_owner`, which lets the `line` option name a client's line; without
+it a client's line is refused as before, and a named line is never retried on
+another, so every existing caller is unchanged.
+
+A campaign can be duplicated: `POST {base}/campaigns/{id}/duplicate` makes a
+draft named `<name> (copy)` on the same line (only while the actor may still
+use it, else 422), with the same body, today's footer and the recipients judged
+again against today's opt-out register exactly as a new list is. 201 with the
+show payload plus the create endpoint's `report`.
+
+Quiet hours: `messaging.campaigns.quiet_hours` (default 20:00 to 08:00 in
+`app.timezone`, null to switch off). A sending campaign sends nothing inside the
+window, stays `sending`, and resumes by itself; nothing is paused, retried or
+cooled, and the scheduling grace does not apply to the wait. The sender's run
+reports `quiet`, and the command prints a line saying so. Scheduling a time
+inside the window is 422 on `send_at`. Campaign payloads carry `waiting_label`
+and the list's settings carry `quiet_hours`. `Support\SmsQuietHours` holds the
+rule and every sentence. Only campaigns are held.
+
+Results: show() carries `campaign.results` (sent, failed, skipped, replied,
+opted out, each with a formatted `value_label`) and `campaign.results_note`.
+Replied counts texts back on the same conversation within
+`messaging.campaigns.reply_window_days` (default 7) of each send; opted out
+counts opt-outs in the line owner's register made after the send. Both are
+counted in SQL by the new `Services\Sms\SmsCampaignResults`, and recipient rows
+carry the same facts as `replied` and `opted_out`. `GET
+{base}/campaigns/{id}/export` streams every recipient as CSV with a byte order
+mark, merge fields as columns and spreadsheet formulas neutralised.
+
+`SmsTemplateController` has `templateQuery()`, `templateOwner()` and
+`mayManageTemplates()` hooks, so a host can give a client its own templates the
+way it gives one its own campaigns; the defaults keep the house's behaviour.
+Template rows gain `segments_label`.
+
 ## 4.33.1 — 2026-12-11
 
 A Zoom SMS sign-in that Zoom has refused for good is now recorded on the

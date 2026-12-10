@@ -9,6 +9,7 @@ use Visnsstudio\VisnsPackages\Models\SmsCampaignRecipient;
 use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Models\SmsMessage;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
+use Visnsstudio\VisnsPackages\Support\SmsQuietHours;
 
 /**
  * The engine behind `sms:send-campaigns`: one minute's worth of texting.
@@ -81,6 +82,17 @@ use Visnsstudio\VisnsPackages\Support\ModuleConfig;
  * above then apply per SENDING number: a cooldown or a spent allowance takes
  * one number out, and the campaign waits only when the pool has none left. A
  * campaign on any other line takes exactly the path it always did.
+ *
+ * ## Quiet hours (4.34.0)
+ *
+ * Between `messaging.campaigns.quiet_hours` start and end a run sends NOTHING
+ * and reports `quiet: true` - see Support\SmsQuietHours. Like the three pacing
+ * mechanisms it pauses nothing: every campaign stays `sending`, no recipient is
+ * touched, no retry is spent and no cooldown is read or written, so the first
+ * run after the window opens carries on exactly where the last one stopped.
+ * Scheduled campaigns are still promoted on time during the window, so one
+ * whose time falls inside it starts and then waits, and the scheduling grace
+ * (which only ever judges a promotion) never reads that wait as lateness.
  */
 class SmsCampaignSender
 {
@@ -131,7 +143,7 @@ class SmsCampaignSender
      *                       it: skipping is a database write, and spending the
      *                       minute's budget on a list of opted-out numbers would
      *                       leave a campaign apparently stuck.
-     * @return array{locked: bool, budget: int, campaigns: int, sent: int, failed: int, skipped: int, retry_wait: int}
+     * @return array{locked: bool, quiet: bool, budget: int, campaigns: int, sent: int, failed: int, skipped: int, retry_wait: int}
      */
     public function run(int $budget): array
     {
@@ -142,6 +154,10 @@ class SmsCampaignSender
 
         $counts = [
             'locked' => false,
+            // True when the run sent nothing because it is quiet hours
+            // (4.34.0), so the command can say so rather than print a row of
+            // zeros that reads like an empty queue.
+            'quiet' => false,
             // What this run was actually allowed to attempt. Reported because
             // it is not necessarily what was asked for, and a run that sent 25
             // of a configured 30 should not look like a run that stopped short.
@@ -196,6 +212,20 @@ class SmsCampaignSender
             SmsCampaign::promoteDue();
         } catch (\Throwable $e) {
             Log::warning('sms.campaign schedule_failed', ['error' => get_class($e)]);
+        }
+
+        // AFTER promoting, so a campaign scheduled into the window (an old row,
+        // or a config change since it was scheduled) is promoted on time and
+        // then waits here, rather than being found late by the grace rule when
+        // the window opens.
+        if (SmsQuietHours::isQuiet(now())) {
+            $counts['quiet'] = true;
+
+            Log::info('sms.campaign quiet_hours', [
+                'campaigns' => SmsCampaign::dueQuery()->count(),
+            ]);
+
+            return $counts;
         }
 
         foreach (SmsCampaign::dueQuery()->get() as $campaign) {

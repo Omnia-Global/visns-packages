@@ -1971,6 +1971,32 @@ return [
             'max_retries' => 30,
         ],
 
+        /*
+        |----------------------------------------------------------------------
+        | Campaign sending hours and results (4.34.0)
+        |----------------------------------------------------------------------
+        */
+        'campaigns' => [
+            /*
+            | Quiet hours, wall clock in `app.timezone`. A campaign that is
+            | sending sends nothing from `start` until `end`, stays `sending`,
+            | and carries on by itself when the window opens; a time to
+            | schedule one inside the window is refused. A start later than
+            | the end crosses midnight. Null, or a blank start or end, turns
+            | the rule off. Campaigns only: one-to-one texts, login codes and
+            | campaign tests are never held. See Support\SmsQuietHours.
+            */
+            'quiet_hours' => ['start' => '20:00', 'end' => '08:00'],
+
+            /*
+            | How long after a campaign text a text back from that person
+            | counts as a reply in the campaign's results, in days. The reply
+            | itself stays in the inbox like any other; this only decides what
+            | the results card counts.
+            */
+            'reply_window_days' => 7,
+        ],
+
         'zoom' => [
             /*
             | Null = reuse the call queue's `call_queue.api` credentials, which

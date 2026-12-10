@@ -1681,6 +1681,15 @@ class VisnsPackagesServiceProvider extends ServiceProvider
      * this module follows and the one that stops a future `{base}/campaigns/foo`
      * quietly landing somewhere.
      *
+     * 4.34.0 adds three, under the same permission and the same
+     * `{base}/campaigns/{id}/...` shape so a host mirroring the screen for a
+     * client mounts them the same way:
+     *
+     *   POST {base}/campaigns/{id}/test       {to}: one real text of the first
+     *                                         message, from the campaign's line
+     *   POST {base}/campaigns/{id}/duplicate  a new draft built from this one
+     *   GET  {base}/campaigns/{id}/export     every recipient as CSV
+     *
      * @return void
      */
     protected function registerMessagingBulkRoutes(array $routeMiddleware, string $prefix, string $base)
@@ -1738,6 +1747,20 @@ class VisnsPackagesServiceProvider extends ServiceProvider
                 Route::post($base . '/campaigns/{id}/retry-failed', [
                     SmsCampaignController::class,
                     'retryFailed',
+                ])->whereNumber('id');
+
+                // 4.34.0.
+                Route::post($base . '/campaigns/{id}/test', [
+                    SmsCampaignController::class,
+                    'test',
+                ])->whereNumber('id');
+                Route::post($base . '/campaigns/{id}/duplicate', [
+                    SmsCampaignController::class,
+                    'duplicate',
+                ])->whereNumber('id');
+                Route::get($base . '/campaigns/{id}/export', [
+                    SmsCampaignController::class,
+                    'export',
                 ])->whereNumber('id');
 
                 Route::delete($base . '/campaigns/{id}', [

@@ -4,17 +4,26 @@ namespace Visnsstudio\VisnsPackages\Controllers;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
 use Visnsstudio\VisnsPackages\Models\SmsCampaign;
 use Visnsstudio\VisnsPackages\Models\SmsCampaignRecipient;
 use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsBulkPacing;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsCampaignRenderer;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsCampaignResults;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsCampaignSender;
 use Visnsstudio\VisnsPackages\Services\Sms\SmsOptOuts;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsSystemResult;
+use Visnsstudio\VisnsPackages\Services\Sms\SmsSystemSender;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 use Visnsstudio\VisnsPackages\Support\PhoneNumber;
 use Visnsstudio\VisnsPackages\Support\SchemaColumns;
 use Visnsstudio\VisnsPackages\Support\SmsCampaignSchedule;
 use Visnsstudio\VisnsPackages\Support\SmsPayload;
+use Visnsstudio\VisnsPackages\Support\SmsQuietHours;
+use Visnsstudio\VisnsPackages\Support\ZoomSmsErrors;
 
 /**
  * Bulk campaigns: import a list, write one message, watch it go out.
@@ -64,6 +73,17 @@ use Visnsstudio\VisnsPackages\Support\SmsPayload;
  * same 404 as one that never existed. The house's routes keep exactly what they
  * had. Permissions stay the ROUTE's business (middleware), which is why no
  * action here asks whether the caller "manages" anything.
+ *
+ * ## Test, duplicate, results (4.34.0)
+ *
+ * test() texts one number the campaign's first message, from the campaign's own
+ * line, through SmsSystemSender - so it is a real text that counts against the
+ * line's day and is recorded in the system-message ledger, and it never makes a
+ * thread or touches the campaign. duplicate() builds a new draft from an old
+ * campaign through the same judging a new list gets. show() carries the results
+ * card and export() the whole list as CSV, both from SmsCampaignResults. All of
+ * them reach the campaign through campaign() and its line through lineQuery(),
+ * so a host's subclass narrows them with no further work.
  */
 class SmsCampaignController extends \App\Http\Controllers\Controller
 {
@@ -72,6 +92,15 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
 
     /** How many rendered messages the preview endpoint returns. */
     private const PREVIEW_LIMIT = 3;
+
+    /** Tests one person may send of one campaign per window (4.34.0). */
+    private const TESTS_PER_WINDOW = 5;
+
+    /** That window, in seconds. */
+    private const TEST_WINDOW_SECONDS = 600;
+
+    /** The ledger's `purpose` for a test send. */
+    public const TEST_PURPOSE = 'campaign_test';
 
     public function __construct(
         private SmsOptOuts $optOuts,
@@ -186,6 +215,9 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
                 // times are in and the earliest/latest values, already in
                 // `Y-m-d\TH:i`, so a browser never does date arithmetic.
                 'schedule' => SmsCampaignSchedule::window(),
+                // Quiet hours (4.34.0): `{enabled, start, end, label}`, so the
+                // picker can say which times it will refuse and why.
+                'quiet_hours' => SmsQuietHours::describe(),
             ],
         ]);
     }
@@ -305,11 +337,13 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
         ]);
     }
 
+    /**
+     * One campaign, with its results card (4.34.0): `results` in a fixed order
+     * and `results_note` saying what Replied counts.
+     */
     public function show(Request $request, $id)
     {
-        return response()->json([
-            'campaign' => SmsPayload::campaign($this->campaign($request, $id)),
-        ]);
+        return response()->json($this->showPayload($this->campaign($request, $id)));
     }
 
     /**
@@ -338,10 +372,20 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
 
         $page = $query->paginate(self::RECIPIENTS_PER_PAGE);
 
+        // `replied` and `opted_out` for the page served (4.34.0): two queries
+        // for the whole page, the same definitions the results card counts.
+        $flags = app(SmsCampaignResults::class)->flagsFor(
+            $campaign,
+            $page->getCollection()->map(fn (SmsCampaignRecipient $r) => (int) $r->id)->all()
+        );
+
         return response()->json([
             'recipients' => $page
                 ->getCollection()
-                ->map(fn (SmsCampaignRecipient $r) => SmsPayload::campaignRecipient($r))
+                ->map(fn (SmsCampaignRecipient $r) => SmsPayload::campaignRecipient($r, [
+                    'replied' => isset($flags['replied'][(int) $r->id]),
+                    'opted_out' => isset($flags['opted_out'][(int) $r->id]),
+                ]))
                 ->values(),
             'meta' => [
                 'total' => $page->total(),
@@ -520,6 +564,251 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
     }
 
     /**
+     * Text one number the campaign's first message (4.34.0).
+     *
+     * Exactly what the first recipient (lowest id) would receive: the same
+     * renderer, their merge values, the campaign's footer. With nobody on the
+     * list yet the merge fields render blank, which is itself worth seeing.
+     *
+     * From the campaign's OWN line and no other - a test from a pool number
+     * would prove nothing about how the campaign will look on a phone - via
+     * SmsSystemSender, so it is a real text: it counts against the line's day
+     * and is recorded in the system-message ledger as `campaign_test`. It makes
+     * no thread, touches no recipient, counter or status, and is never held by
+     * quiet hours: the person pressing it is looking at their phone.
+     *
+     * Refusals: a cancelled campaign 409; an unreadable, non-mobile or
+     * opted-out number 422 on `to`; more than five tests of one campaign by
+     * one person in ten minutes 429. A send that failed is `200 {ok: false,
+     * reason}`, the house contract for a transport that is down.
+     */
+    public function test(Request $request, $id)
+    {
+        $campaign = $this->campaign($request, $id);
+
+        if ($campaign->status === SmsCampaign::STATUS_CANCELLED) {
+            $message = 'A cancelled campaign cannot be tested. Duplicate it to build it again.';
+
+            return response()->json(['message' => $message, 'errors' => ['status' => [$message]]], 409);
+        }
+
+        $data = $request->validate([
+            'to' => ['required', 'string', 'max:32'],
+        ], [
+            'to.required' => 'Type the mobile number to send the test to.',
+        ]);
+
+        $line = $campaign->line;
+
+        if ($line === null) {
+            return $this->refuse('line_id', 'The line this campaign sends from no longer exists.');
+        }
+
+        if (! (bool) $line->active) {
+            return $this->refuse('line_id', 'That line is not active, so nothing can be sent from it.');
+        }
+
+        $to = $this->optOuts->normalise(trim((string) $data['to']));
+
+        if ($to === null) {
+            return $this->refuse('to', 'That number could not be read. Type a mobile number, like 0412 345 678.');
+        }
+
+        if (! PhoneNumber::isMobile($to)) {
+            return $this->refuse('to', 'That is not a mobile number, so it cannot take a text.');
+        }
+
+        // The register the real send checks: the line owner's.
+        if ($this->optOuts->isOptedOut($to, (int) ($line->client_id ?? 0))) {
+            return $this->refuse(
+                'to',
+                'That number has opted out of texts from this number, so a test cannot be sent to it.'
+            );
+        }
+
+        $key = $this->testLimitKey($request, $campaign);
+
+        if (RateLimiter::tooManyAttempts($key, self::TESTS_PER_WINDOW)) {
+            $minutes = max(1, (int) ceil(RateLimiter::availableIn($key) / 60));
+
+            return response()->json([
+                'message' => sprintf(
+                    'That is %d tests of this campaign in ten minutes. Try again in %d %s.',
+                    self::TESTS_PER_WINDOW,
+                    $minutes,
+                    $minutes === 1 ? 'minute' : 'minutes'
+                ),
+            ], 429);
+        }
+
+        RateLimiter::hit($key, self::TEST_WINDOW_SECONDS);
+
+        $first = $campaign->recipients()->orderBy('id')->first();
+
+        $recipient = $first ?? (new SmsCampaignRecipient())->forceFill(['name' => null, 'extra' => []]);
+
+        $result = app(SmsSystemSender::class)->send(
+            $to,
+            $this->renderer->render($campaign, $recipient),
+            self::TEST_PURPOSE,
+            // Pinned: this line, never another, and no retry elsewhere.
+            ['line' => $line, 'any_owner' => true, 'retry' => false]
+        );
+
+        Log::info('sms.campaign test', [
+            'campaign_id' => $campaign->id,
+            'line_id' => $line->id,
+            'outcome' => $result->outcome,
+            'system_message_id' => $result->record?->id,
+        ]);
+
+        if (! $result->ok) {
+            return response()->json([
+                'ok' => false,
+                'reason' => $this->testFailure($result, $line),
+            ]);
+        }
+
+        $name = $first !== null && trim((string) $first->name) !== '' ? trim((string) $first->name) : null;
+
+        return response()->json([
+            'ok' => true,
+            'message' => sprintf('Test sent to ••• %s from %s.', substr($to, -3), (string) $line->label),
+            'used_recipient' => $name,
+            'used_label' => match (true) {
+                $first === null => 'No recipients yet, so merge fields are blank.',
+                $name !== null => sprintf("Filled in with %s's details.", $name),
+                default => "Filled in with the first recipient's details.",
+            },
+        ]);
+    }
+
+    /**
+     * A new draft built from this campaign (4.34.0).
+     *
+     * Any status may be copied - the usual reason is "send that again next
+     * month". The copy takes the name with " (copy)", the body, the line (only
+     * while lineQuery() still answers for it) and the recipients, judged again
+     * exactly as a newly imported list is: today's opt-out register, duplicates,
+     * unreadable numbers. Today's footer, not the old campaign's, because the
+     * copy is a new campaign and create snapshots the footer as config has it.
+     * Nothing else carries over: no schedule, no stamps, no counters.
+     *
+     * 201 with show()'s payload for the new campaign, plus the `report` a
+     * create answers with, so a screen can say who was left out.
+     */
+    public function duplicate(Request $request, $id)
+    {
+        $source = $this->campaign($request, $id);
+
+        $line = $this->lineQuery($request)->find($source->line_id);
+
+        if ($line === null) {
+            return $this->refuse(
+                'line_id',
+                'The line this campaign sent from is no longer available, so it cannot be copied.'
+            );
+        }
+
+        if (! (bool) $line->active) {
+            return $this->refuse('line_id', 'That line is not active, so nothing can be sent from it.');
+        }
+
+        $rows = $source->recipients()
+            ->orderBy('id')
+            ->get(['name', 'number', 'extra'])
+            ->map(fn (SmsCampaignRecipient $r) => [
+                'name' => $r->name,
+                'number' => (string) $r->number,
+                'extra' => is_array($r->extra) ? $r->extra : null,
+            ])
+            ->all();
+
+        $sorted = $this->sortRecipients($rows, $this->optOutClientId($request));
+
+        if ($sorted['accepted'] === []) {
+            return $this->refuse(
+                'recipients',
+                'None of this campaign\'s recipients can be texted now: every number is unreadable or has opted out.'
+            );
+        }
+
+        if (count($sorted['accepted']) > $this->maxRecipients()) {
+            return $this->refuse('recipients', sprintf(
+                'This campaign has %d usable numbers and a campaign now takes at most %d, so it cannot be copied whole.',
+                count($sorted['accepted']),
+                $this->maxRecipients()
+            ));
+        }
+
+        $suffix = ' (copy)';
+        $name = rtrim(mb_substr((string) $source->name, 0, 191 - mb_strlen($suffix))) . $suffix;
+
+        $actor = $this->actor($request);
+
+        $campaign = SmsCampaign::create([
+            'line_id' => $line->id,
+            'user_id' => $actor['user_id'] ?? null,
+            'name' => $name,
+            'body' => $source->body,
+            'footer' => $this->footer(),
+            'status' => SmsCampaign::STATUS_DRAFT,
+            'total' => count($sorted['accepted']),
+        ] + $this->createdByName($actor));
+
+        $this->insertRecipients($campaign, $sorted['accepted']);
+
+        Log::info('sms.campaign duplicated', [
+            'campaign_id' => $campaign->id,
+            'from_campaign_id' => $source->id,
+            'recipients' => count($sorted['accepted']),
+        ]);
+
+        return response()->json($this->showPayload($campaign->fresh(['line', 'user'])) + [
+            'report' => [
+                'accepted' => count($sorted['accepted']),
+                'invalid' => $sorted['invalid'],
+                'duplicates' => $sorted['duplicates'],
+                'opted_out' => $sorted['opted_out'],
+            ],
+        ], 201);
+    }
+
+    /**
+     * Every recipient as a CSV file (4.34.0).
+     *
+     * Streamed, a chunk at a time, so a big campaign never sits in memory. A
+     * UTF-8 byte order mark first, because without it Excel reads the file as
+     * the system code page and a name with an accent arrives mangled. Columns
+     * and cell guarding are SmsCampaignResults::writeCsv()'s.
+     */
+    public function export(Request $request, $id)
+    {
+        $campaign = $this->campaign($request, $id);
+
+        $slug = Str::slug((string) $campaign->name);
+        $filename = ($slug !== '' ? $slug : 'campaign') . '-recipients.csv';
+
+        $results = app(SmsCampaignResults::class);
+
+        return response()->stream(function () use ($campaign, $results): void {
+            $out = fopen('php://output', 'w');
+
+            fwrite($out, "\xEF\xBB\xBF");
+
+            $rows = $results->writeCsv($campaign, $out);
+
+            fclose($out);
+
+            Log::info('sms.campaign exported', ['campaign_id' => $campaign->id, 'rows' => $rows]);
+        }, 200, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => 'attachment; filename="' . $filename . '"',
+            'Cache-Control' => 'no-store',
+        ]);
+    }
+
+    /**
      * Delete a draft.
      *
      * DRAFTS ONLY. Once a campaign has started, its recipients are the record of
@@ -595,7 +884,7 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
             return $this->refuse('send_at', SmsCampaignSchedule::BAD_FORMAT);
         }
 
-        $problem = SmsCampaignSchedule::problem($at);
+        $problem = SmsCampaignSchedule::problem($at) ?? SmsQuietHours::scheduleProblem($at);
 
         if ($problem !== null) {
             return $this->refuse('send_at', $problem);
@@ -818,6 +1107,59 @@ class SmsCampaignController extends \App\Http\Controllers\Controller
         $name = trim((string) ($actor['created_by_name'] ?? ''));
 
         return ['created_by_name' => $name !== '' ? mb_substr($name, 0, 191) : null];
+    }
+
+    /**
+     * show()'s answer: the campaign, its results card and what Replied means.
+     *
+     * @return array<string, mixed>
+     */
+    private function showPayload(SmsCampaign $campaign): array
+    {
+        $summary = app(SmsCampaignResults::class)->summary($campaign);
+
+        return [
+            'campaign' => SmsPayload::campaign($campaign) + $summary,
+        ];
+    }
+
+    /**
+     * The rate limiter's key for one person testing one campaign. A portal
+     * actor who is not a row in `users` is keyed by name, which is what the
+     * hooks give us to tell one from another.
+     */
+    private function testLimitKey(Request $request, SmsCampaign $campaign): string
+    {
+        $actor = $this->actor($request);
+
+        $who = $actor['user_id'] !== null && $actor['user_id'] !== ''
+            ? 'user:' . $actor['user_id']
+            : 'name:' . sha1((string) ($actor['created_by_name'] ?? '') . '|' . (string) $request->ip());
+
+        return 'sms-campaign-test:' . $campaign->id . ':' . $who;
+    }
+
+    /**
+     * The sentence for a test that did not go, by outcome. The same words the
+     * campaign sender and the inbox use where they have them; the provider's
+     * own refusal where it said something we have no better words for.
+     */
+    private function testFailure(SmsSystemResult $result, SmsLine $line): string
+    {
+        $error = trim((string) $result->error);
+
+        return match ($result->outcome) {
+            SmsSystemResult::OUTCOME_NOT_CONNECTED => ! $line->isHouse() && $error !== ''
+                && $error !== 'SMS is not connected'
+                ? $error
+                : SmsCampaignSender::NOT_CONNECTED,
+            SmsSystemResult::OUTCOME_BLOCKED => (string) ZoomSmsErrors::sentence(ZoomSmsErrors::OPTED_OUT),
+            SmsSystemResult::OUTCOME_THROTTLED => 'Zoom asked us to slow down. Try the test again in a minute.',
+            SmsSystemResult::OUTCOME_TIMEOUT => 'Zoom did not answer in time. The test may still arrive, so wait a minute before sending another.',
+            SmsSystemResult::OUTCOME_INVALID_NUMBER => 'That number could not be read. Type a mobile number, like 0412 345 678.',
+            SmsSystemResult::OUTCOME_REJECTED => $error !== '' ? $error : 'Zoom refused the test.',
+            default => 'The test could not be sent: Zoom could not be reached. Try again in a minute.',
+        };
     }
 
     /**

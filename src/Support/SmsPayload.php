@@ -180,6 +180,13 @@ class SmsPayload
             // present, because a missing key reads to a front end exactly like
             // a null and the two must not be told apart by accident.
             'waiting' => $pacing->waitingFor($campaign),
+            // Quiet hours (4.34.0): the sentence while a sending campaign is
+            // held by them, else null. Beside `waiting` rather than inside it
+            // because the two answer different questions - the line versus
+            // the clock - and either can be true without the other.
+            'waiting_label' => $campaign->status === SmsCampaign::STATUS_SENDING && SmsQuietHours::isQuiet(now())
+                ? SmsQuietHours::waitingSentence(now())
+                : null,
         ];
     }
 
@@ -190,9 +197,12 @@ class SmsPayload
      * does with them is its business, and the thread they name is an ordinary
      * conversation reachable through the ordinary endpoints.
      *
+     * @param  array<string, bool>  $flags  `replied` / `opted_out` (4.34.0),
+     *         worked out for a whole page at once by SmsCampaignResults and
+     *         appended as given; a caller with none passes none.
      * @return array<string, mixed>
      */
-    public static function campaignRecipient(SmsCampaignRecipient $recipient): array
+    public static function campaignRecipient(SmsCampaignRecipient $recipient, array $flags = []): array
     {
         return [
             'id' => $recipient->id,
@@ -205,7 +215,7 @@ class SmsPayload
             'sent_at' => $recipient->sent_at?->toIso8601String(),
             'message_id' => $recipient->message_id === null ? null : (int) $recipient->message_id,
             'thread_id' => $recipient->thread_id === null ? null : (int) $recipient->thread_id,
-        ];
+        ] + $flags;
     }
 
     /**

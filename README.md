@@ -1990,7 +1990,7 @@ undoable.
 
 | Method | URI | What it does |
 | --- | --- | --- |
-| GET | `{base}/campaigns` | `{campaigns: [], settings: {per_minute, per_run, send_interval_ms, per_day, max_recipients, footer, footer_required, max_body_length}}` |
+| GET | `{base}/campaigns` | `{campaigns: [], settings: {per_minute, per_run, send_interval_ms, per_day, max_recipients, footer, footer_required, max_body_length, schedule, quiet_hours}}` |
 | POST | `{base}/campaigns` | `{line_id, name, body, recipients: [{name?, number, extra?}]}` → 201 `{campaign, report}` |
 | POST | `{base}/campaigns/preview` | `{body, recipients}` → `{previews: [{name, number, body, segments}]}` — the first 3, rendered exactly as the sender would |
 | GET | `{base}/campaigns/{id}` | `{campaign}` |
@@ -2000,6 +2000,9 @@ undoable.
 | POST | `{base}/campaigns/{id}/cancel` | → cancelled; pending recipients become `skipped` |
 | POST | `{base}/campaigns/{id}/retry-failed` | failed → pending, retries reset; a completed campaign goes back to sending |
 | DELETE | `{base}/campaigns/{id}` | **drafts only** (422 otherwise) |
+| POST | `{base}/campaigns/{id}/test` | `{to}` → one real text of the first message, from the campaign's line (4.34.0) |
+| POST | `{base}/campaigns/{id}/duplicate` | → 201 a new draft built from this one, `{campaign, report}` (4.34.0) |
+| GET | `{base}/campaigns/{id}/export` | every recipient as CSV (4.34.0) |
 | GET | `{base}/opt-outs` | `?search=`, newest first, 200 max |
 | POST | `{base}/opt-outs` | `{number, note?}` → 201 |
 | DELETE | `{base}/opt-outs/{id}` | opt a number back in |
@@ -2025,6 +2028,117 @@ written until the whole list has been judged: zero usable rows, or more than
 
 Illegal transitions answer **422 with a sentence** naming what the campaign is
 ("A completed campaign cannot be started."), never a silent no-op.
+
+##### Sending a test (4.34.0)
+
+`POST {base}/campaigns/{id}/test` with `{to}` texts that one number **exactly
+what the first recipient (lowest id) will receive**: the same renderer, their
+merge values, the campaign's footer. With nobody on the list yet the merge
+fields render blank, which is itself worth seeing before four hundred people do.
+
+It goes **from the campaign's own line and no other** (never a pool number),
+through `SmsSystemSender` with the new `any_owner` option, so it is a real text:
+it counts against the line's day in `SmsLineUsage` and is recorded in
+`sms_system_messages` with purpose `campaign_test`. It makes **no thread and no
+inbox message**, and touches no recipient, counter or status. Quiet hours never
+hold it: the person pressing it is looking at their phone.
+
+```json
+{ "ok": true,
+  "message": "Test sent to ••• 123 from Reception.",
+  "used_recipient": "Jane Citizen",
+  "used_label": "Filled in with Jane Citizen's details." }
+```
+
+`used_recipient` is null and `used_label` says "No recipients yet, so merge
+fields are blank." on an empty list. A send that did not go is
+`200 {ok: false, reason}`. Refusals: a cancelled campaign is **409**; `to`
+unreadable, not a mobile, or on the line owner's opt-out register is **422** on
+`errors.to`; more than five tests of one campaign by one person in ten minutes
+is **429** `{message}`. The number is normalised exactly as an imported list's
+is. `SmsSystemSender::send()`'s `line` option still refuses a client's line
+unless `any_owner` is true, and a named line is never retried on another, so
+every existing caller behaves as it did.
+
+##### Duplicating (4.34.0)
+
+`POST {base}/campaigns/{id}/duplicate` copies a campaign in any status into a
+new **draft**: `<name> (copy)` (trimmed to fit 191 characters), the same body,
+today's footer, and the same line **only while `lineQuery()` still answers for
+it and it is active** (422 on `line_id` otherwise). The recipients (name,
+number, merge data) are judged again exactly as a newly imported list is:
+today's opt-out register, duplicates, unreadable numbers, `max_recipients`.
+Nothing else carries over: no schedule, no stamps, no counters. The answer is
+201 with show()'s `campaign` plus the create endpoint's `report`, so the screen
+can say who was left out.
+
+##### Quiet hours (4.34.0)
+
+```php
+'campaigns' => [
+    'quiet_hours' => ['start' => '20:00', 'end' => '08:00'], // app.timezone wall clock; null = off
+    'reply_window_days' => 7,                                 // what Replied counts, below
+],
+```
+
+Between `start` and `end` a campaign that is `sending` **sends nothing**,
+stays `sending`, and carries on by itself when the window opens. Like the
+pacing it pauses nothing, touches no recipient, spends no retry and never reads
+or writes a cooldown; the run reports `quiet: true` and the command says so.
+Scheduled campaigns are still promoted on time inside the window (they start,
+then wait), so the scheduling grace never reads the wait as lateness. A window
+whose start is later than its end crosses midnight; a blank, malformed or equal
+start and end turns the rule off. `Support\SmsQuietHours` is the one rule and
+every sentence.
+
+Scheduling a `send_at` inside the window is **422** on `errors.send_at`: "That
+time is inside quiet hours (20:00 to 08:00). Pick a time between 08:00 and
+20:00." Starting now inside the window is allowed; the campaign payload (list
+row and show) carries **`waiting_label`**, "Quiet hours: sending resumes at
+08:00." while it is sending and held, else null. The list's `settings` carries
+`quiet_hours: {enabled, start, end, label}`. One-to-one texts, login codes and
+tests are never held.
+
+##### Results and export (4.34.0)
+
+`GET {base}/campaigns/{id}` carries `campaign.results`, in this order:
+
+```json
+[{ "key": "sent", "label": "Sent", "value": 1234, "value_label": "1,234" },
+ { "key": "failed", "label": "Failed", "value": 3, "value_label": "3" },
+ { "key": "skipped", "label": "Skipped", "value": 2, "value_label": "2" },
+ { "key": "replied", "label": "Replied", "value": 41, "value_label": "41" },
+ { "key": "opted_out", "label": "Opted out", "value": 5, "value_label": "5" }]
+```
+
+and `campaign.results_note`, "Replied counts texts back within 7 days; replies
+stay in the inbox." **Replied** is a sent recipient who wrote back on the same
+conversation the text went into, after their own send and within
+`reply_window_days`: a text to another of the practice's numbers is another
+conversation and does not count. **Opted out** is a sent recipient whose number
+was added to the line owner's register after their send. Both are EXISTS
+subqueries, one query each per campaign (`Services\Sms\SmsCampaignResults`), and
+the recipients endpoint's rows carry the same two facts as `replied` and
+`opted_out` for the page served.
+
+`GET {base}/campaigns/{id}/export` streams every recipient as CSV
+(`text/csv; charset=UTF-8`, a UTF-8 byte order mark so Excel reads names,
+`attachment; filename="<name-slug>-recipients.csv"`, `Cache-Control: no-store`):
+Name, Number (E.164 as stored), Status, Sent at (app timezone, `Y-m-d H:i`),
+Error, Replied, Opted out, then one column per merge field the recipients carry,
+sorted. A text cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return
+is written with a leading `'` so a spreadsheet does not run it. A campaign
+outside the controller's scope is the same 404 as on every other action.
+
+##### Templates for a client (4.34.0)
+
+`SmsTemplateController` gained the hooks the campaign controller has:
+`templateQuery()` (the house's templates), `templateOwner()` (what a new one is
+stamped with, `client_id` null) and `mayManageTemplates()` (Messaging Manage).
+Every action goes through them, so a host extends the class, points them at one
+client and gets that client's templates and nobody else's (another's is a 404).
+The owner is written with `forceFill` from the hook, never from the request.
+Template rows carry `segments_label` ("1 text", "2 texts").
 
 
 #### Client-owned lines

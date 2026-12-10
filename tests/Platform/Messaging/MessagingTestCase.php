@@ -30,6 +30,12 @@ abstract class MessagingTestCase extends TestCase
         // The default in config, restated here so a test reading this file knows
         // which transport it is running against without chasing the default.
         $app['config']->set('visns-packages.messaging.transport', 'null');
+
+        // Quiet hours OFF for the tests that are not about them (4.34.0): the
+        // shipped window is 20:00 to 08:00, and a suite run in the evening
+        // must not find every campaign held. MessagingCampaignToolsTest turns
+        // them on deliberately, with the clock pinned.
+        $app['config']->set('visns-packages.messaging.campaigns.quiet_hours', null);
     }
 
     protected function defineDatabaseMigrations()
