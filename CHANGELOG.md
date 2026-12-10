@@ -31,8 +31,9 @@ always did. Run the two new migrations.
   connection is replaced (`OAuthConnection::storeUserConnection()`). A house
   line sends on its `oauth_connection_id` when that is an active house
   `zoom_sms` row, else on the house connection whose token user is the line's
-  `zoom_user_id`, else on the newest house connection as before. With one
-  house connection nothing changes. The deauthorization webhook already
+  `zoom_user_id`, else (with ONE house connection) on that connection as
+  before; with two or more and no match the send is not connected (see
+  Changed). With one house connection nothing changes. The deauthorization webhook already
   matched by Zoom user and is unchanged.
 - **`Services\Sms\SmsLineUsage`**: `record()`, `today()`, `todayFor()`.
   Counted where Zoom accepted a send (all three `sendSms()` paths), on the log
@@ -46,7 +47,6 @@ always did. Run the two new migrations.
   (`daily_cap` else `messaging.pool.daily_cap`, 900; campaigns on a line that
   also sends codes stop `messaging.pool.codes_reserve`, 300, short), and
   `configure()`. A client's pool and the house's never share a number.
-  Campaign rotation is not wired in yet.
 - **`sms:pool`** (list; `add <number> --codes|--bulk [--cap=]`;
   `remove <number> [--codes] [--bulk]`; `--dry-run`) and **`sms:connections`**
   (the house's or `--client=`'s Zoom SMS connections, the Zoom user each is,
@@ -71,8 +71,32 @@ always did. Run the two new migrations.
 - `ZoomSmsTransport::retryAfterFrom()`, `SchemaColumns::hasTable()`,
   `ZoomSmsClient::sendingConnectionFor()`.
 
+- **Campaign rotation** (`Services\Sms\SmsCampaignRotation`, the one
+  reading the sender, `SmsBulkPacing::waitingFor()` and the ETA share). A
+  campaign whose own line is in its owner's bulk pool sends across that pool:
+  somebody with an established conversation on one of the pool's numbers (an
+  inbound message, or an outbound one that was sent or delivered) is texted
+  from that number only, and WAITS (pending, retries untouched) while it
+  cannot send; everybody else goes out on the least used number that is not
+  cooling, is under its bulk cap and has campaign allowance left. A pool
+  number found not connected is set aside for the rest of the run (logged
+  `sms.campaign pool line not connected`); the campaign pauses only when every
+  number has been. A 429 cools the number that met it. A campaign on a line
+  outside the bulk pool sends exactly as before.
+
 ### Changed
 
+- **`SmsBulkPacing::usedToday()`** counts a line's sent campaign recipients
+  by the line their thread is on (the SENDING line), falling back to the
+  campaign's line for a recipient with no thread. For a campaign that does not
+  rotate the number is the same as before. `waitingFor()` answers for a
+  rotating campaign only when no pool number can send (the first cooldown to
+  end, else "after midnight"); `minutesRemaining()` reads the whole pool's
+  day.
+- **A house line whose Zoom user matches none of two or more active house
+  connections is not connected** (`ZoomSmsClient::HOUSE_USER_NOT_CONNECTED`)
+  instead of sending on the newest connection, which would be the wrong Zoom
+  user (7639). With one house connection the fallback is unchanged.
 - A refused SMS send is logged with its HTTP status and Zoom's code only,
   never Zoom's body (a 7037 refusal's body is the recipient's number), on the
   user-token path and on the Server-to-Server path for the send endpoint.

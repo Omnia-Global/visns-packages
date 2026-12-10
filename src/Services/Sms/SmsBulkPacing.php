@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Visnsstudio\VisnsPackages\Models\SmsCampaign;
 use Visnsstudio\VisnsPackages\Models\SmsCampaignRecipient;
+use Visnsstudio\VisnsPackages\Models\SmsThread;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 
 /**
@@ -117,6 +118,9 @@ class SmsBulkPacing
      * @var array<int, int>
      */
     private array $usedToday = [];
+
+    /** See rotation(). */
+    private ?SmsCampaignRotation $rotation = null;
 
     /* ---------------------------------------------------------------------
      | The interval
@@ -263,11 +267,40 @@ class SmsBulkPacing
             ->where('line_id', $lineId)
             ->select('id');
 
+        // The SENDING line (4.33.0): a rotating campaign's texts go out on
+        // several numbers, and the allowance is about the Zoom user behind the
+        // number that actually sent. The recipient's thread is on that line.
+        // A sent recipient with no thread (or one whose thread has gone) is
+        // counted against its campaign's line, as every recipient was before -
+        // and for a campaign that does not rotate, whose threads are all on its
+        // own line, the two readings are the same number.
+        $recipients = (new SmsCampaignRecipient())->getTable();
+        $threads = (new SmsThread())->getTable();
+
+        $threadIds = SmsThread::query()
+            ->where('line_id', $lineId)
+            ->select('id');
+
         return $this->usedToday[$lineId] = (int) SmsCampaignRecipient::query()
             ->where('status', SmsCampaignRecipient::STATUS_SENT)
             ->whereNotNull('sent_at')
             ->whereBetween('sent_at', [Carbon::now()->startOfDay(), Carbon::now()->endOfDay()])
-            ->whereIn('campaign_id', $campaignIds)
+            ->where(function ($q) use ($threadIds, $campaignIds, $recipients, $threads): void {
+                $q->whereIn($recipients . '.thread_id', $threadIds)
+                    ->orWhere(function ($q) use ($campaignIds, $recipients, $threads): void {
+                        $q->whereIn($recipients . '.campaign_id', $campaignIds)
+                            ->where(function ($q) use ($recipients, $threads): void {
+                                // NULL NOT IN (...) is NULL, so "no thread" is
+                                // its own branch rather than a NOT IN.
+                                $q->whereNull($recipients . '.thread_id')
+                                    ->orWhereNotExists(function ($q) use ($recipients, $threads): void {
+                                        $q->selectRaw('1')
+                                            ->from($threads)
+                                            ->whereColumn($threads . '.id', $recipients . '.thread_id');
+                                    });
+                            });
+                    });
+            })
             ->count();
     }
 
@@ -326,6 +359,14 @@ class SmsBulkPacing
             return null;
         }
 
+        // A rotating campaign (4.33.0) waits only when NO number in its pool
+        // can send, and then for the one that frees up first.
+        $members = $this->rotation()->poolFor($campaign);
+
+        if ($members !== null) {
+            return $this->poolWaitingFor($campaign, $members);
+        }
+
         $until = $this->cooldownUntil($lineId);
 
         if ($until !== null) {
@@ -351,6 +392,52 @@ class SmsBulkPacing
                 $this->perDay()
             ),
         ];
+    }
+
+    /**
+     * waitingFor() for a rotating campaign: null while any member of the pool
+     * could send; otherwise the cooldown that ends first (a cooldown's end
+     * beats "after midnight"), else the day's allowance.
+     *
+     * @param  \Illuminate\Support\Collection<int, \Visnsstudio\VisnsPackages\Models\SmsLine>  $members
+     * @return array{reason: string, until: string|null, message: string}|null
+     */
+    private function poolWaitingFor(SmsCampaign $campaign, $members): ?array
+    {
+        $rotation = $this->rotation();
+        $owner = SmsCampaignRotation::owner($campaign->line);
+
+        if ($rotation->available($owner)->isNotEmpty()) {
+            return null;
+        }
+
+        $until = $rotation->firstCooldownEnd($members);
+
+        if ($until !== null) {
+            return [
+                'reason' => 'cooldown',
+                'until' => $until->toIso8601String(),
+                'message' => sprintf(
+                    'Zoom asked us to slow down; sending resumes at %s.',
+                    $until->format('H:i')
+                ),
+            ];
+        }
+
+        return [
+            'reason' => 'daily_allowance',
+            'until' => Carbon::now()->addDay()->startOfDay()->toIso8601String(),
+            'message' => "Today's allowance on every number this campaign sends from is used; sending resumes after midnight.",
+        ];
+    }
+
+    /**
+     * The rotation reading, built on THIS instance so the allowance it reads
+     * is the one this instance has been counting.
+     */
+    public function rotation(): SmsCampaignRotation
+    {
+        return $this->rotation ??= new SmsCampaignRotation(app(SmsLinePool::class), $this);
     }
 
     /* ---------------------------------------------------------------------
@@ -395,11 +482,19 @@ class SmsBulkPacing
         $lineId = (int) $campaign->line_id;
         $perDay = $this->perDay();
 
-        if ($perDay === 0 || $lineId <= 0) {
-            return (int) ceil($pending / $perRun);
-        }
+        // A rotating campaign (4.33.0) has the whole pool's day rather than one
+        // line's: what every member has left today, and what they can send
+        // between them on a fresh one (each held to its bulk cap as well).
+        $members = $lineId > 0 ? $this->rotation()->poolFor($campaign) : null;
 
-        $capacityToday = $this->remainingToday($lineId);
+        if ($members !== null) {
+            $capacityToday = $this->rotation()->remainingToday($members);
+            $perDay = max(1, $this->rotation()->perDay($members));
+        } elseif ($perDay === 0 || $lineId <= 0) {
+            return (int) ceil($pending / $perRun);
+        } else {
+            $capacityToday = $this->remainingToday($lineId);
+        }
 
         $today = min($pending, $capacityToday);
         $left = $pending - $today;

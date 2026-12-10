@@ -23,8 +23,9 @@ use Visnsstudio\VisnsPackages\Support\SchemaColumns;
  *
  *   codes   login codes and other texts the application sends for itself
  *           (SmsSystemSender)
- *   bulk    campaigns (rotation for them is a later change; the flag, the cap
- *           and the eligibility rule are here so both roles share one reading)
+ *   bulk    campaigns: a campaign whose own line is a member rotates across
+ *           its owner's bulk pool (Services\Sms\SmsCampaignRotation, which
+ *           reads the cap and the eligibility rule from here)
  *
  * A line may be in both. It then serves campaigns only up to its cap less
  * `messaging.pool.codes_reserve`, so a campaign can never use the headroom a

@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Visnsstudio\VisnsPackages\Models\SmsCampaign;
 use Visnsstudio\VisnsPackages\Models\SmsCampaignRecipient;
+use Visnsstudio\VisnsPackages\Models\SmsLine;
 use Visnsstudio\VisnsPackages\Models\SmsMessage;
 use Visnsstudio\VisnsPackages\Support\ModuleConfig;
 
@@ -72,6 +73,14 @@ use Visnsstudio\VisnsPackages\Support\ModuleConfig;
  * **None of the three pauses a campaign.** Pausing needs a human to press
  * Resume, and nobody should have to do that because a line ran out of allowance
  * at half past four.
+ *
+ * ## Rotation (4.33.0)
+ *
+ * A campaign whose line is in its owner's BULK pool sends across the whole
+ * pool - see workRotating() and SmsCampaignRotation. The three mechanisms
+ * above then apply per SENDING number: a cooldown or a spent allowance takes
+ * one number out, and the campaign waits only when the pool has none left. A
+ * campaign on any other line takes exactly the path it always did.
  */
 class SmsCampaignSender
 {
@@ -94,12 +103,22 @@ class SmsCampaignSender
      */
     private bool $attempted = false;
 
+    /** The transport's reason on the last rotating not-connected answer. */
+    private ?string $lastNotConnectedError = null;
+
+    /** Which pool number a rotating campaign's next text goes out on (4.33.0). */
+    private SmsCampaignRotation $rotation;
+
     public function __construct(
         private SmsService $sms,
         private SmsOptOuts $optOuts,
         private SmsCampaignRenderer $renderer,
-        private SmsBulkPacing $pacing
+        private SmsBulkPacing $pacing,
+        ?SmsCampaignRotation $rotation = null
     ) {
+        // Built on the run's own pacing instance, so the allowance the rotation
+        // reads is the one recordSend() counts down during the run.
+        $this->rotation = $rotation ?? $this->pacing->rotation();
     }
 
     /**
@@ -193,6 +212,24 @@ class SmsCampaignSender
                 // receiving this from a number they have never seen, in reply to
                 // nothing, is worse than a campaign that stopped and said why.
                 $this->pause($campaign, 'The line this campaign sends from no longer exists.');
+
+                continue;
+            }
+
+            // A campaign whose line is in its owner's bulk pool rotates across
+            // the pool (4.33.0). Every other campaign takes the path below,
+            // which is exactly the one it always took.
+            $members = $this->rotation->poolFor($campaign);
+
+            if ($members !== null) {
+                $result = $this->workRotating($campaign, $members, $budget, $counts);
+
+                $budget = $result['budget'];
+                $counts = $result['counts'];
+
+                if ($result['end']) {
+                    return $counts;
+                }
 
                 continue;
             }
@@ -323,6 +360,219 @@ class SmsCampaignSender
     }
 
     /**
+     * One rotating campaign's share of the run (4.33.0) - the campaign's texts
+     * go out across its owner's bulk pool. See SmsCampaignRotation for the two
+     * rules that pick the number; what this adds is the run:
+     *
+     *  - **the allowance is per sending line.** SmsCampaignRotation::available()
+     *    leaves out a number whose allowance is spent, and recordSend() counts
+     *    each text against the number that sent it.
+     *  - **a recipient tied to a number that cannot send WAITS** - pending,
+     *    untouched, not retried - while the run goes on to the next person.
+     *  - **a number that is not connected is set aside for the rest of the
+     *    run**, and the campaign pauses only when every number has been.
+     *  - **a 429 still ends the run**, having cooled the number that met it;
+     *    next minute that number is cooling and everybody not tied to it goes
+     *    out on another.
+     *
+     * Every pass of the loop sends, finishes or skips a recipient, defers one
+     * (the query leaves deferred ones out), sets a number aside (at most once
+     * each) or leaves the loop, so it cannot spin.
+     *
+     * @param  \Illuminate\Support\Collection<int, SmsLine>  $members
+     * @param  array<string, int|bool>  $counts
+     * @return array{budget: int, counts: array<string, int|bool>, end: bool}
+     */
+    private function workRotating(SmsCampaign $campaign, $members, int $budget, array $counts): array
+    {
+        $line = $campaign->line;
+        $owner = SmsCampaignRotation::owner($line);
+
+        // Asked once, as for any campaign: when NO number in the pool can send
+        // the campaign is waiting, and its recipients are not touched.
+        $waiting = $this->pacing->waitingFor($campaign);
+
+        if ($waiting !== null) {
+            $counts['retry_wait'] += 1;
+
+            Log::info('sms.campaign waiting', [
+                'campaign_id' => $campaign->id,
+                'line_id' => $line->id,
+                'reason' => $waiting['reason'],
+                'until' => $waiting['until'],
+            ]);
+
+            return ['budget' => $budget, 'counts' => $counts, 'end' => false];
+        }
+
+        /** @var array<int, SmsLine> $byId */
+        $byId = [];
+
+        foreach ($members as $member) {
+            $byId[(int) $member->id] = $member;
+        }
+
+        // Numbers found not connected in this run.
+        $aside = [];
+
+        // Recipients waiting for their own number in this run.
+        $deferred = [];
+
+        $touched = false;
+        $outOfNumbers = false;
+
+        while ($budget > 0) {
+            $recipient = $campaign->recipients()
+                ->where('status', SmsCampaignRecipient::STATUS_PENDING)
+                ->when($deferred !== [], fn ($q) => $q->whereNotIn('id', $deferred))
+                ->orderBy('id')
+                ->first();
+
+            if ($recipient === null) {
+                break;
+            }
+
+            // Before choosing a number: somebody who has said STOP is skipped
+            // whichever number they are tied to, and waits for none.
+            if ($this->skipIfOptedOut($campaign, $recipient)) {
+                $touched = true;
+                $counts['skipped'] = (int) $counts['skipped'] + 1;
+
+                continue;
+            }
+
+            $tiedId = $this->rotation->establishedLineId((string) $recipient->number, array_keys($byId));
+
+            if ($tiedId !== null && isset($byId[$tiedId])) {
+                if (in_array($tiedId, $aside, true) || ! $this->rotation->canSend($byId[$tiedId], $aside)) {
+                    // A conversation keeps its number. Not sent from another,
+                    // not retried, not touched: next run asks again.
+                    $deferred[] = (int) $recipient->id;
+
+                    continue;
+                }
+
+                $via = $byId[$tiedId];
+            } else {
+                $via = $this->rotation->available($owner, $aside)->first();
+
+                if ($via === null) {
+                    // Nothing in the pool can send for anybody new; anybody
+                    // tied to a number is equally stuck, since that number is
+                    // in the same reading.
+                    $outOfNumbers = true;
+
+                    break;
+                }
+            }
+
+            if ($this->attempted) {
+                $this->sleepBetweenSends($this->pacing->intervalMs());
+            }
+
+            $outcome = $this->deliverVia($campaign, $recipient, $via, true);
+
+            if ($outcome === 'not_connected') {
+                // Nothing reached Zoom: no budget, no allowance, no interval.
+                // That number sits out the rest of this run.
+                $aside[] = (int) $via->id;
+
+                Log::warning('sms.campaign pool line not connected', [
+                    'campaign_id' => $campaign->id,
+                    'line_id' => $via->id,
+                ]);
+
+                if (count(array_intersect(array_keys($byId), $aside)) >= count($byId)) {
+                    // Every number in the pool, so the campaign cannot send at
+                    // all: today's pause, with today's sentence.
+                    $this->pause($campaign, $this->notConnectedReason($line, $this->lastNotConnectedError));
+
+                    $counts['campaigns'] += 1;
+
+                    $campaign->syncCounts();
+
+                    return ['budget' => $budget, 'counts' => $counts, 'end' => true];
+                }
+
+                continue;
+            }
+
+            $touched = true;
+
+            if ($outcome === 'stop' || $outcome === 'paused') {
+                $counts['campaigns'] += 1;
+
+                if ($outcome === 'stop') {
+                    $counts['retry_wait'] += 1;
+                }
+
+                $campaign->syncCounts();
+
+                return ['budget' => $budget, 'counts' => $counts, 'end' => true];
+            }
+
+            $counts[$outcome] = (int) ($counts[$outcome] ?? 0) + 1;
+
+            if ($outcome !== 'skipped') {
+                $budget--;
+
+                $this->attempted = true;
+
+                if ($outcome === 'sent') {
+                    $this->pacing->recordSend((int) $via->id);
+                }
+            }
+        }
+
+        if ($touched) {
+            $counts['campaigns'] += 1;
+        }
+
+        if ($deferred !== []) {
+            // Not the campaign waiting - other numbers are free - but people
+            // who have not been texted yet, so counted and said.
+            $counts['retry_wait'] += count($deferred);
+
+            Log::info('sms.campaign recipients waiting for their number', [
+                'campaign_id' => $campaign->id,
+                'count' => count($deferred),
+            ]);
+        }
+
+        if ($outOfNumbers && $campaign->pendingCount() > 0) {
+            // The pool used up what it had mid-campaign: said out loud, as the
+            // single-line path says a spent allowance.
+            $counts['retry_wait'] += 1;
+
+            $waiting = $this->pacing->waitingFor($campaign);
+
+            Log::info('sms.campaign waiting', [
+                'campaign_id' => $campaign->id,
+                'line_id' => $line->id,
+                'reason' => $waiting['reason'] ?? 'no_line_available',
+                'until' => $waiting['until'] ?? null,
+            ]);
+        }
+
+        $campaign->syncCounts();
+
+        $this->completeIfDone($campaign);
+
+        return ['budget' => $budget, 'counts' => $counts, 'end' => false];
+    }
+
+    /**
+     * The sentence a not-connected pause carries: today's rule - a house line
+     * keeps NOT_CONNECTED, a client's line carries the transport's reason.
+     */
+    private function notConnectedReason(?SmsLine $line, ?string $error): string
+    {
+        return $line !== null && ! $line->isHouse() && trim((string) $error) !== ''
+            ? (string) $error
+            : self::NOT_CONNECTED;
+    }
+
+    /**
      * One recipient.
      *
      * @return string  'sent' | 'failed' | 'skipped' - what happened to this
@@ -331,25 +581,58 @@ class SmsCampaignSender
      */
     private function deliver(SmsCampaign $campaign, SmsCampaignRecipient $recipient): string
     {
-        // Checked here rather than at import time ONLY, because an opt-out that
-        // arrived while the campaign was half sent has to be honoured for the
-        // other half. The import check is a courtesy that tells somebody before
-        // they press start; this one is the rule.
-        // The register of whoever owns the line: a client's campaign honours the
-        // STOPs sent to that client, and the house's honours the house's.
-        if ($this->optOuts->isOptedOut((string) $recipient->number, (int) ($campaign->line?->client_id ?? 0))) {
-            $this->finish($recipient, SmsCampaignRecipient::STATUS_SKIPPED, SmsCampaignRecipient::ERROR_OPTED_OUT);
-
-            $campaign->forceFill(['skipped' => (int) $campaign->skipped + 1])->save();
-
+        if ($this->skipIfOptedOut($campaign, $recipient)) {
             return 'skipped';
         }
 
+        return $this->deliverVia($campaign, $recipient, $campaign->line, false);
+    }
+
+    /**
+     * Skip this recipient if they have opted out. True when skipped.
+     *
+     * Checked at send time rather than at import time ONLY, because an opt-out
+     * that arrived while the campaign was half sent has to be honoured for the
+     * other half. The import check is a courtesy that tells somebody before
+     * they press start; this one is the rule.
+     * The register of whoever owns the line: a client's campaign honours the
+     * STOPs sent to that client, and the house's honours the house's. A
+     * rotating campaign's pool is one owner's, so this is the same register
+     * whichever of its numbers would have sent.
+     */
+    private function skipIfOptedOut(SmsCampaign $campaign, SmsCampaignRecipient $recipient): bool
+    {
+        if (! $this->optOuts->isOptedOut((string) $recipient->number, (int) ($campaign->line?->client_id ?? 0))) {
+            return false;
+        }
+
+        $this->finish($recipient, SmsCampaignRecipient::STATUS_SKIPPED, SmsCampaignRecipient::ERROR_OPTED_OUT);
+
+        $campaign->forceFill(['skipped' => (int) $campaign->skipped + 1])->save();
+
+        return true;
+    }
+
+    /**
+     * Send one recipient's text from `$via`.
+     *
+     * @param  bool  $rotating  A rotating campaign: a `not_connected` answer
+     *                          comes back as 'not_connected' (the caller sets
+     *                          that number aside and tries another) rather than
+     *                          pausing the campaign.
+     * @return string  as deliver(), plus 'not_connected' when `$rotating`.
+     */
+    private function deliverVia(
+        SmsCampaign $campaign,
+        SmsCampaignRecipient $recipient,
+        ?SmsLine $via,
+        bool $rotating
+    ): string {
         $message = $this->sms->sendToNumber(
             (string) $recipient->number,
             $this->renderer->render($campaign, $recipient),
             $campaign->user,
-            $campaign->line
+            $via
         );
 
         if ($message === null) {
@@ -366,6 +649,14 @@ class SmsCampaignSender
             $campaign->forceFill(['failed' => (int) $campaign->failed + 1])->save();
 
             return 'failed';
+        }
+
+        if ($message->status === SmsMessage::STATUS_NOT_CONNECTED && $rotating) {
+            // One number of several cannot send. The recipient stays pending,
+            // untouched; the caller tries another number.
+            $this->lastNotConnectedError = $message->error !== null ? (string) $message->error : null;
+
+            return 'not_connected';
         }
 
         if ($message->status === SmsMessage::STATUS_NOT_CONNECTED) {
@@ -392,12 +683,14 @@ class SmsCampaignSender
         $result = $this->sms->lastResult();
 
         if ($message->status === SmsMessage::STATUS_FAILED && $result !== null && $result->retryable) {
-            if ($result->rateLimited && $campaign->line !== null) {
+            if ($result->rateLimited && $via !== null) {
                 // Zoom has said, in so many words, that we are going too fast.
                 // Cool the LINE rather than the campaign: the limit is about the
                 // Zoom user behind the number, so a second campaign on the same
-                // number must wait too and one on another number must not.
-                $this->pacing->cool((int) $campaign->line->id, $result->retryAfter);
+                // number must wait too and one on another number must not. The
+                // line the text actually went out on - for a rotating campaign
+                // that need not be the campaign's own (4.33.0).
+                $this->pacing->cool((int) $via->id, $result->retryAfter);
             }
 
             return $this->waitAndRetry($campaign, $recipient, (string) ($message->error ?? 'The provider could not be reached.'));

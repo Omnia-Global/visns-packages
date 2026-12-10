@@ -129,6 +129,15 @@ class ZoomSmsClient extends ZoomApiClient
     /** What it answers when its connection can no longer produce a token. */
     public const CLIENT_EXPIRED = "This line's Zoom connection has expired. Reconnect Zoom in the portal.";
 
+    /**
+     * What a house line answers when several house Zoom users are connected
+     * and none of them holds its number (4.33.0).
+     */
+    public const HOUSE_USER_NOT_CONNECTED = "No Zoom SMS connection is signed in as the Zoom user who holds this line's number. Connect that user under Settings > Integrations.";
+
+    /** Set by houseConnection() when it answered null for that reason. */
+    private bool $houseUserUnmatched = false;
+
     public function __construct()
     {
         parent::__construct();
@@ -195,7 +204,9 @@ class ZoomSmsClient extends ZoomApiClient
     /**
      * The `zoom_sms` connection a send on this line would go out on - the
      * rule sendSms() follows, for `sms:connections` to report. Null for a house
-     * line means the Server-to-Server app; for a client line, not connected.
+     * line means the Server-to-Server app - or, when several house users are
+     * connected and none holds the line's number, not connected; for a client
+     * line, not connected.
      */
     public function sendingConnectionFor(SmsLine $line): ?OAuthConnection
     {
@@ -308,6 +319,20 @@ class ZoomSmsClient extends ZoomApiClient
 
         if ($line !== null && ! $line->isHouse()) {
             return $this->sendForClient($connection, $from, $to, $body, $userId);
+        }
+
+        if ($connection === null && $this->houseUserUnmatched) {
+            // Several house users connected, none of them this number's - see
+            // houseConnection(). Nothing is attempted, on the S2S token least
+            // of all (it is not this number's user either).
+            $this->houseUserUnmatched = false;
+
+            return [
+                'success' => false,
+                'http_code' => 0,
+                'not_connected' => true,
+                'data' => ['message' => self::HOUSE_USER_NOT_CONNECTED],
+            ];
         }
 
         // No user-level connection: the original Server-to-Server path,
@@ -620,8 +645,10 @@ class ZoomSmsClient extends ZoomApiClient
      *   house line               the line's `oauth_connection_id` while it is
      *                            an active house `zoom_sms` row; else the active
      *                            house connection whose token user is the
-     *                            line's `zoom_user_id` (newest first); else the
-     *                            house's newest active connection (4.33.0)
+     *                            line's `zoom_user_id` (newest first); else,
+     *                            with ONE active house connection, that one;
+     *                            with two or more and no match, null and the
+     *                            send is NOT CONNECTED (4.33.0)
      *   client line              the line's own connection while it is active,
      *                            this client's and a `zoom_sms` one; otherwise
      *                            the client's active `zoom_sms` connection;
@@ -678,6 +705,8 @@ class ZoomSmsClient extends ZoomApiClient
      */
     private function houseConnection(SmsLine $line): ?OAuthConnection
     {
+        $this->houseUserUnmatched = false;
+
         if ($line->oauth_connection_id !== null) {
             $own = $line->connection;
 
@@ -693,21 +722,33 @@ class ZoomSmsClient extends ZoomApiClient
         $zoomUserId = trim((string) ($line->zoom_user_id ?? ''));
 
         if ($zoomUserId !== '') {
-            $match = OAuthConnection::query()
+            $rows = OAuthConnection::query()
                 ->forClient(null)
                 ->where('provider', self::USER_PROVIDER)
                 ->where('is_active', true)
                 ->orderByDesc('created_at')
                 ->orderByDesc('id')
-                ->get()
-                ->first(static fn (OAuthConnection $row): bool => trim((string) Arr::get(
-                    (array) ($row->metadata ?? []),
-                    'token_user.id',
-                    ''
-                )) === $zoomUserId);
+                ->get();
+
+            $match = $rows->first(static fn (OAuthConnection $row): bool => trim((string) Arr::get(
+                (array) ($row->metadata ?? []),
+                'token_user.id',
+                ''
+            )) === $zoomUserId);
 
             if ($match !== null) {
                 return $match;
+            }
+
+            if ($rows->count() >= 2) {
+                // Several house users and none of them is this number's: the
+                // newest would send as the wrong Zoom user, which Zoom refuses
+                // (7639). Not connected instead, so a pool tries another
+                // number. With ONE house connection the legacy fallback below
+                // stands: that install has only ever had the one user.
+                $this->houseUserUnmatched = true;
+
+                return null;
             }
         }
 

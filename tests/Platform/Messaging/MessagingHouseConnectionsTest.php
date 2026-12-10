@@ -288,7 +288,26 @@ class MessagingHouseConnectionsTest extends MessagingTestCase
         Http::assertNotSent(fn (HttpRequest $request) => $request->hasHeader('Authorization', 'Bearer tok-bob'));
     }
 
-    public function test_a_house_line_with_no_matching_user_falls_back_to_the_newest_connection(): void
+    public function test_with_one_house_connection_a_line_with_no_matching_user_still_falls_back_to_it(): void
+    {
+        $this->useRealZoom();
+        $this->fakeZoom();
+
+        // A single-user install: the line's user is not the token's, and the
+        // legacy fallback stands exactly as it was.
+        $this->houseConnection('tok-alice', 'alice');
+
+        $line = $this->line([], ['phone_number' => '+61893752542', 'zoom_user_id' => 'carol']);
+
+        $message = app(SmsService::class)->sendToNumber('0412 345 678', 'Hello', null, $line);
+
+        $this->assertSame(SmsMessage::STATUS_SENT, $message->status);
+        Http::assertSent(fn (HttpRequest $request) => str_ends_with($request->url(), '/phone/sms/messages')
+            && $request->hasHeader('Authorization', 'Bearer tok-alice'));
+        $this->assertSame('tok-alice', app(ZoomSmsClient::class)->sendingConnectionFor($line)?->access_token);
+    }
+
+    public function test_with_several_house_users_a_line_with_no_matching_user_is_not_connected(): void
     {
         $this->useRealZoom();
         $this->fakeZoom();
@@ -299,10 +318,19 @@ class MessagingHouseConnectionsTest extends MessagingTestCase
 
         $line = $this->line([], ['phone_number' => '+61893752542', 'zoom_user_id' => 'carol']);
 
-        app(SmsService::class)->sendToNumber('0412 345 678', 'Hello', null, $line);
+        $message = app(SmsService::class)->sendToNumber('0412 345 678', 'Hello', null, $line);
 
-        Http::assertSent(fn (HttpRequest $request) => str_ends_with($request->url(), '/phone/sms/messages')
-            && $request->hasHeader('Authorization', 'Bearer tok-bob'));
+        // The newest connection is Bob's, and Bob does not hold this number:
+        // sending as him is a 7639. Nothing is attempted, on any token.
+        $this->assertSame(SmsMessage::STATUS_NOT_CONNECTED, $message->status);
+        $this->assertSame(ZoomSmsClient::HOUSE_USER_NOT_CONNECTED, $message->error);
+        Http::assertNotSent(fn (HttpRequest $request) => str_ends_with($request->url(), '/phone/sms/messages'));
+        $this->assertNull(app(ZoomSmsClient::class)->sendingConnectionFor($line));
+
+        // The flag does not leak to the next send: a line of Alice's still
+        // sends on her token.
+        $alice = $this->line([], ['phone_number' => '+61893752543', 'zoom_user_id' => 'alice']);
+        $this->assertSame(SmsMessage::STATUS_SENT, app(SmsService::class)->sendToNumber('0412 345 679', 'Hi', null, $alice)->status);
     }
 
     public function test_a_house_lines_pointer_wins_but_never_to_a_client_or_inactive_row(): void

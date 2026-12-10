@@ -30,6 +30,15 @@ class FakeZoomSmsClient extends ZoomSmsClient
 
     public static bool $shouldThrow = false;
 
+    /**
+     * An answer for one line's sends, keyed by line id, used instead of
+     * `$response` for that line (4.33.0: a pool where one number is not
+     * connected or meets a 429 and the others do not).
+     *
+     * @var array<int, array<string, mixed>>
+     */
+    public static array $responsesByLine = [];
+
     public static function reset(): void
     {
         self::$sends = [];
@@ -40,6 +49,7 @@ class FakeZoomSmsClient extends ZoomSmsClient
         ];
         self::$users = ['success' => true, 'users' => []];
         self::$shouldThrow = false;
+        self::$responsesByLine = [];
     }
 
     public function sendSms(string $from, string $to, string $body, ?string $userId = null, ?SmsLine $line = null): array
@@ -61,6 +71,10 @@ class FakeZoomSmsClient extends ZoomSmsClient
             // shape that would actually go to Zoom.
             'request' => $this->sendBody($from, $to, $body, $userId),
         ];
+
+        if ($line !== null && array_key_exists((int) $line->id, self::$responsesByLine)) {
+            return self::$responsesByLine[(int) $line->id];
+        }
 
         return self::$response;
     }
